@@ -141,33 +141,34 @@ async def test_orchestrator_full_qso_via_scripted_decodes() -> None:
             slot_clock=FakeSlotClock(count=0),  # don't auto-fire
         )
         await orch.start()
-        await asyncio.sleep(0.2)  # wait for gpsd's first TPV
-        # gpsd live-snapshot must be populated; cached HardwareState only
-        # gets a fresh copy when handle_start_cq() runs its refresh.
-        assert orch.gps.snapshot.mode == 3, "gpsd snapshot didn't populate"
+        try:
+            await asyncio.sleep(0.2)  # wait for gpsd's first TPV
+            assert orch.gps.snapshot.mode == 3, "gpsd snapshot didn't populate"
 
-        await orch.handle_start_cq()
-        assert orch.status().state == "CQ_CALLING"
+            await orch.handle_start_cq()
+            assert orch.status().state == "CQ_CALLING"
 
-        # Drive 4 slots by hand
-        for i in range(4):
+            # Drive the exchange and leave the closing TX slot to the RR73.
+            for i in range(4):
+                posix = 1_700_000_000.0 + i * 15
+                await orch.process_slot(SlotTick(
+                    index=i, posix=posix,
+                    utc_start=datetime.fromtimestamp(posix, tz=UTC),
+                ))
+
+            assert orch.status().state == "QSO_GRACE"
+            log_action = next(a for a in orch._action_log if a.kind == "LOG_QSO")
+            assert log_action.payload["call"] == "W1AW"
+            assert log_action.payload["grid_rcvd"] == "FN31"
+
+            # The following receive slot completes grace and resumes CQ.
+            posix += 15
             await orch.process_slot(SlotTick(
-                index=i,
-                posix=1_700_000_000.0 + i * 15,
-                utc_start=datetime.fromtimestamp(1_700_000_000.0 + i * 15, tz=UTC),
+                index=4, posix=posix, utc_start=datetime.fromtimestamp(posix, tz=UTC),
             ))
-
-        snap = orch.status()
-        # WSJT-Z-style auto_cq: pressing CQ enables a loopback so the
-        # machine returns to CQ_CALLING after each logged QSO. Stop is
-        # the explicit way out — see state_machine.on_user_start_cq.
-        assert snap.state == "CQ_CALLING", \
-            f"expected CQ_CALLING after auto-cq loopback, got {snap.state}"
-        assert any(a.kind == "LOG_QSO" for a in orch._action_log)
-        log_action = next(a for a in orch._action_log if a.kind == "LOG_QSO")
-        assert log_action.payload["call"] == "W1AW"
-        assert log_action.payload["grid_rcvd"] == "FN31"
-        await orch.stop()
+            assert orch.status().state == "CQ_CALLING"
+        finally:
+            await orch.stop()
 
 
 @pytest.mark.asyncio
