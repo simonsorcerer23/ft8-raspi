@@ -110,7 +110,7 @@ echte_staende() {
 
 umask 077
 if ! ssh -o ConnectTimeout=20 -o BatchMode=yes "sebastian@${HOST}" true 2>/dev/null; then
-    LETZTER="$(echte_staende | head -1)"
+    LETZTER="$(echte_staende | sed -n "1p")"
     if [ -n "$LETZTER" ]; then
         ALTER_H=$(( ( $(date +%s) - $(stat -c %Y "$LETZTER/ft8-backup.tgz") ) / 3600 ))
     else
@@ -129,34 +129,60 @@ if ! ssh -o ConnectTimeout=20 -o BatchMode=yes "sebastian@${HOST}" true 2>/dev/n
     exit 1
 fi
 
-# Das Ziel erst anlegen, wenn die Station antwortet. Vorher entstand bei
-# jedem Offline-Lauf ein leeres Zeitstempel-Verzeichnis — nach zwei Wochen
-# Pause haette der naechste erfolgreiche Lauf beim Aufraeumen alle echten
-# Staende fuer die leeren geopfert. Scheitert der Lauf danach, raeumt die
-# Falle das halbe Verzeichnis wieder weg.
-mkdir -p "$DEST"
-trap '[ -s "${DEST}/ft8-backup.tgz" ] || rm -rf "$DEST"' EXIT
+# Ein Stand zaehlt erst nach erfolgreicher Archiv- und Spiegelpruefung.
+mkdir -p "$DEST_BASE"
+STAGING="$(mktemp -d "${DEST_BASE}/.ft8-backup-XXXXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+ARCHIV="${STAGING}/ft8-backup.tgz"
 echo "== Backup von ${HOST} nach ${DEST}"
 
-# Von den taeglichen DB-Kopien unter backups/ nur die juengste mitnehmen.
-# Bis 2026-11-14 lag die Datenbank achtfach im Archiv (laufende Datei plus
-# sieben Kopien): 544 MB je Tag statt weniger MB, lokal 7 GB. Die juengste
-# Kopie bleibt drin, weil sie per VACUUM INTO entstand und in sich stimmig
-# ist; die laufende Datei liest tar, waehrend sie geschrieben wird.
-# umask 077: Das Archiv traegt alle Zugangsdaten und lag sonst waehrend der
-# Uebertragung fuer jeden Benutzer lesbar unter /tmp.
-ssh -o ConnectTimeout=20 "sebastian@${HOST}" \
-    ". /etc/ft8-appliance/install.env 2>/dev/null; umask 077; ALT=\$(sudo sh -c 'ls -t /var/lib/ft8-appliance/backups/qso-2*.sqlite 2>/dev/null' | tail -n +2 | sed 's|^|--exclude=|'); sudo tar czf /tmp/ft8-backup.tgz --ignore-failed-read --exclude=/var/lib/ft8-appliance/qsl \$ALT ${PATHS[*]} \"\${APP_DIR}/data/cty.dat\" 2>/dev/null; sudo chown \$(id -un) /tmp/ft8-backup.tgz; sudo chmod 600 /tmp/ft8-backup.tgz"
-scp -q "sebastian@${HOST}:/tmp/ft8-backup.tgz" "${DEST}/"
-ssh "sebastian@${HOST}" 'rm -f /tmp/ft8-backup.tgz'
-chmod 600 "${DEST}/ft8-backup.tgz"
+# SQLite erzeugt einen konsistenten Stand einschliesslich des aktiven WAL.
+# Das Archiv laeuft nur ueber SSH, auf dem Pi liegt allein die private DB-Kopie.
+ssh -o ConnectTimeout=20 "sebastian@${HOST}" "bash -s -- ${PATHS[*]}" >"$ARCHIV" <<'REMOTE'
+set -euo pipefail
+APP_DIR=/home/sebastian/ft8-raspi
+if [ -f /etc/ft8-appliance/install.env ]; then
+    . /etc/ft8-appliance/install.env
+fi
+sudo -n bash -s -- "${APP_DIR}" "$@" <<'ROOT'
+set -euo pipefail
+umask 077
+APP_DIR=$1
+shift
+ARBEIT="$(mktemp -d)"
+trap 'rm -rf "$ARBEIT"' EXIT
+DB_NAME=ft8-snapshot-qso.sqlite
+python3 - "$ARBEIT/$DB_NAME" <<'PY'
+import sqlite3, sys
+
+with sqlite3.connect("file:/var/lib/ft8-appliance/qso.sqlite?mode=ro", uri=True) as quelle:
+    with sqlite3.connect(sys.argv[1]) as ziel:
+        quelle.backup(ziel)
+PY
+PFAD=()
+for datei in "$@" "${APP_DIR}/data/cty.dat"; do PFAD+=("${datei#/}"); done
+# Von den SQLite-Tageskopien zusaetzlich nur die juengste behalten.
+AUSSCHLUSS=()
+mapfile -t KOPIEN < <(ls -t /var/lib/ft8-appliance/backups/qso-2*.sqlite 2>/dev/null || true)
+for datei in "${KOPIEN[@]:1}"; do AUSSCHLUSS+=("--exclude=${datei#/}"); done
+tar czf - --ignore-failed-read -C / \
+    --exclude=var/lib/ft8-appliance/qsl \
+    --exclude=var/lib/ft8-appliance/qso.sqlite \
+    --exclude=var/lib/ft8-appliance/qso.sqlite-wal \
+    --exclude=var/lib/ft8-appliance/qso.sqlite-shm \
+    --exclude=var/lib/ft8-appliance/qso.sqlite-journal \
+    "${AUSSCHLUSS[@]}" \
+    --transform='s|^ft8-snapshot-qso[.]sqlite$|var/lib/ft8-appliance/qso.sqlite|' \
+    "${PFAD[@]}" -C "$ARBEIT" "$DB_NAME"
+ROOT
+REMOTE
 
 # Verifizieren statt hoffen: die drei Dateien, ohne die ein Neuaufbau weh tut.
 echo "== Pruefe Inhalt"
 # Liste einmal materialisieren: "tar | grep -q" beendet grep frueh, tar stirbt
 # an SIGPIPE und pipefail wertet die Pipeline als Fehler — die Pruefung meldete
 # dann "FEHLT" fuer Dateien, die im Archiv liegen.
-LIST="$(tar tzf "${DEST}/ft8-backup.tgz")"
+LIST="$(tar tzf "$ARCHIV")"
 case "$LIST" in
     *data/cty.dat*) echo "   ok   data/cty.dat (DXCC-Laenderdatenbank)" ;;
     *) echo "   FEHLT data/cty.dat — ohne sie keine Laenderzuordnung auf dem Zielsystem" ;;
@@ -180,20 +206,11 @@ esac
 WLAN=$(grep -c "system-connections/.*\.nmconnection" <<<"$LIST" || true)
 echo "   WLAN-Profile: ${WLAN}"
 
-# Vorhanden ist nicht dasselbe wie heil. qso.sqlite wird im laufenden
-# Betrieb weggeschrieben, waehrend tar sie liest — Hauptdatei und WAL
-# stammen also aus zwei verschiedenen Augenblicken. Meist traegt SQLite
-# das beim Oeffnen zusammen, aber "meist" ist fuer ein Backup zu wenig.
-# Am 2026-09-12 war die Kopie nachweislich in Ordnung; geprueft wird es
-# ab jetzt bei jedem Lauf, denn ein Backup faellt sonst erst an dem Tag
-# auf, an dem man es braucht.
-if [ "$FAIL" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
-    PRUEF_DIR="$(mktemp -d)"
-    trap 'rm -rf "$PRUEF_DIR"; [ -s "${DEST}/ft8-backup.tgz" ] || rm -rf "$DEST"' EXIT
-    if tar xzf "${DEST}/ft8-backup.tgz" -C "$PRUEF_DIR" \
-            var/lib/ft8-appliance/ 2>/dev/null; then
-        # Als Bedingung, nicht als nackter Befehl: Unter set -e beendete ein
-        # Exit 1 der Pruefung sonst das ganze Skript, bevor FAIL gesetzt war.
+# Der konsistente SQLite-Stand muss sich aus dem fertigen Archiv lesen lassen.
+if [ "$FAIL" -eq 0 ]; then
+    PRUEF_DIR="${STAGING}/pruefung"
+    mkdir "$PRUEF_DIR"
+    if tar xzf "$ARCHIV" -C "$PRUEF_DIR" var/lib/ft8-appliance/qso.sqlite; then
         if ! python3 - "$PRUEF_DIR/var/lib/ft8-appliance/qso.sqlite" <<'PY'
 import sqlite3, sys
 try:
@@ -213,10 +230,11 @@ PY
             FAIL=1
         fi
     else
-        echo "   WARNUNG qso.sqlite liess sich zur Pruefung nicht entpacken"
+        echo "   FEHLER qso.sqlite liess sich zur Pruefung nicht entpacken"
+        FAIL=1
     fi
 fi
-echo "== $(du -h "${DEST}/ft8-backup.tgz" | cut -f1) in ${DEST}/ft8-backup.tgz"
+rm -rf "${STAGING}/pruefung"
 
 # --- QSL-Bilder: Spiegel statt Kopie ------------------------------------
 # Kein --delete: Auf der Station geloeschte Bilder bleiben hier. Ein Backup,
@@ -243,6 +261,14 @@ else
     FAIL=1
 fi
 
+[ "$FAIL" -eq 0 ] || { echo "!! Backup unvollstaendig"; exit 1; }
+mv -Tn "$STAGING" "$DEST"
+if [ -d "$STAGING" ]; then
+    echo "!! Stand fuer ${STAMP} liegt bereits vor"
+    exit 1
+fi
+echo "== $(du -h "${DEST}/ft8-backup.tgz" | cut -f1) in ${DEST}/ft8-backup.tgz"
+
 # --- Aufraeumen ---------------------------------------------------------
 # Ohne das waechst das Ziel taeglich weiter; am 2026-09-21 lagen dort 1,7 GB,
 # davon 1,6 GB dieselben Bilder in acht Ausgaben. Nur automatisch angelegte
@@ -256,5 +282,3 @@ if [ "${#ALT[@]}" -gt 0 ]; then
     for d in "${ALT[@]}"; do rm -rf "$d"; done
 fi
 echo "== Ziel belegt jetzt $(du -sh "$DEST_BASE" | cut -f1)"
-
-[ "$FAIL" -eq 0 ] || { echo "!! Backup unvollstaendig"; exit 1; }

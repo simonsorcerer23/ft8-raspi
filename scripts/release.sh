@@ -149,32 +149,34 @@ step "Changelog"
 
 # Eintrag aus den Commit-Subjects seit dem letzten Tag bauen (HEAD ist hier
 # noch der letzte Feature-Commit; der release-Build-Commit kommt danach).
-LAST_TAG="$(git tag -l 'v*' --sort=-v:refname | head -1)"
+LAST_TAG="$(git tag -l 'v*' --sort=-v:refname | sed -n '1p')"
 ENTRY_FILE="$(mktemp)"
 trap 'rm -f "${ENTRY_FILE}" "${ENTRY_FILE}.x"' EXIT
 {
     echo "## ${TAG} — $(date +%F)"
-    git log --no-merges --pretty='%s' "${LAST_TAG}..HEAD" 2>/dev/null \
-        | grep -vE '^(release: build for|Auto-generiert|Merge |Co-Authored-By)' \
-        | sed 's/^/- /'
+    BEREICH=(HEAD)
+    [ -z "$LAST_TAG" ] || BEREICH=("${LAST_TAG}..HEAD")
+    git log --no-merges --pretty='%s' "${BEREICH[@]}" \
+        | sed -E '/^(release: build for|Auto-generiert|Merge |Co-Authored-By)/d; s/^/- /'
     echo
 } > "${ENTRY_FILE}"
 echo "  Eintrag für ${TAG} (seit ${LAST_TAG:-Anfang}):"
 sed 's/^/    /' "${ENTRY_FILE}"
 
-if [ ! -f CHANGELOG.md ]; then
-    ./scripts/gen_changelog.sh >/dev/null 2>&1 || true
-fi
-# Neuen Block nach dem Intro (vor dem ersten "## ") einfügen.
-if [ -f CHANGELOG.md ] && grep -q '^## ' CHANGELOG.md; then
-    awk -v ef="${ENTRY_FILE}" '
-        !ins && /^## / { while ((getline l < ef) > 0) print l; ins=1 }
-        { print }
-    ' CHANGELOG.md > "${ENTRY_FILE}.x" && mv "${ENTRY_FILE}.x" CHANGELOG.md
+if [ "${DRY_RUN}" = "1" ]; then
+    echo "  [dry-run] würde CHANGELOG.md aktualisieren"
 else
-    cat "${ENTRY_FILE}" >> CHANGELOG.md
+    # Neuen Block nach dem Intro (vor dem ersten "## ") einfügen.
+    if [ -f CHANGELOG.md ] && grep -q '^## ' CHANGELOG.md; then
+        awk -v ef="${ENTRY_FILE}" '
+            !ins && /^## / { while ((getline l < ef) > 0) print l; ins=1 }
+            { print }
+        ' CHANGELOG.md > "${ENTRY_FILE}.x" && mv "${ENTRY_FILE}.x" CHANGELOG.md
+    else
+        cat "${ENTRY_FILE}" >> CHANGELOG.md
+    fi
+    echo "  ✓ CHANGELOG.md aktualisiert"
 fi
-echo "  ✓ CHANGELOG.md aktualisiert"
 
 # -----------------------------------------------------------------------------
 step "Commit (wenn Änderungen)"

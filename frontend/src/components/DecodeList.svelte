@@ -34,26 +34,29 @@
 
   // Initial fetch of recent decodes from DB so the list isn't empty on tab
   // switch. Live updates land via SSE later (already wired in stores).
-  onMount(async () => {
-    try {
-      const r = await api.decodes({ limit: 100 });
-      decodeStore.setAll(r.decodes);
-    } catch { /* ignore */ }
+  onMount(() => {
+    let active = true;
+    async function refreshDecodes() {
+      try {
+        const r = await api.decodes({ limit: 100 });
+        if (active) decodeStore.setAll(r.decodes);
+      } catch {}
+    }
     async function refreshPileUp() {
       try {
         const r = await api.pileUp();
-        pileUpSet = new Set((r.calls ?? []).map(c => c.toUpperCase()));
+        if (active) pileUpSet = new Set((r.calls ?? []).map(c => c.toUpperCase()));
       } catch {}
     }
+    refreshDecodes();
     refreshPileUp();
-    const t = setInterval(async () => {
-      try {
-        const r = await api.decodes({ limit: 100 });
-        decodeStore.setAll(r.decodes);
-      } catch {}
-    }, 15_000);
-    const tp = setInterval(refreshPileUp, 30_000);
-    return () => { clearInterval(t); clearInterval(tp); };
+    const decodesTimer = setInterval(refreshDecodes, 15_000);
+    const pileupTimer = setInterval(refreshPileUp, 30_000);
+    return () => {
+      active = false;
+      clearInterval(decodesTimer);
+      clearInterval(pileupTimer);
+    };
   });
 
   const shortTs = fmtUtcTime;
@@ -102,7 +105,7 @@
   {:else}
     <ul>
       {#each visible as d (d.id ?? `${d.ts}-${d.message}`)}
-        <li class:to-me={d.call_to && statusFromMe(d.call_to)}
+        <li class:to-me={myCall && d.call_to === myCall}
             class:worked-b4={d.worked_before}
             class:blacklisted={d.blacklisted}
             class:new-dxcc={d.is_new_dxcc}
@@ -141,10 +144,6 @@
     </ul>
   {/if}
 </div>
-
-<script context="module">
-  function statusFromMe() { return false; }  // future: compare against status.callsign
-</script>
 
 <style>
   .wrap { background: var(--panel); border-radius: 8px; padding: 0.6rem; }

@@ -124,21 +124,20 @@
     let s = '';
     s += `operator:\n`;
     s += `${ind(2)}callsign: ${yq(c.operator.callsign)}\n`;
-    if (c.operator.default_locator)
-      s += `${ind(2)}default_locator: ${yq(c.operator.default_locator)}\n`;
+    s += `${ind(2)}default_locator: ${c.operator.default_locator ? yq(c.operator.default_locator) : 'null'}\n`;
     s += `${ind(2)}default_power_w: ${c.operator.default_power_w}\n`;
     if (c.operator.license_class)
       s += `${ind(2)}license_class: ${c.operator.license_class}\n`;
     if (c.rig) {
       s += `\nrig:\n`;
       s += `${ind(2)}model: ${c.rig.model}\n`;
-      s += `${ind(2)}serial_device: "${c.rig.serial_device}"\n`;
+      s += `${ind(2)}serial_device: ${JSON.stringify(c.rig.serial_device ?? '')}\n`;
       s += `${ind(2)}cat_baud: ${c.rig.cat_baud}\n`;
       // Ausdrueckliches null statt Weglassen: Das Backend behaelt seit
       // 2026-11-14 jeden nicht genannten Wert, ein geleertes Feld muss
       // also als leer ankommen.
       s += `${ind(2)}max_power_w: ${c.rig.max_power_w != null && c.rig.max_power_w !== '' ? c.rig.max_power_w : 'null'}\n`;
-      s += `${ind(2)}audio_card_hint: "${c.rig.audio_card_hint ?? ''}"\n`;
+      s += `${ind(2)}audio_card_hint: ${JSON.stringify(c.rig.audio_card_hint ?? '')}\n`;
     }
     if (c.bands?.length) {
       s += `\nbands:\n`;
@@ -153,7 +152,7 @@
     if (c.antennas?.length) {
       s += `\nantennas:\n`;
       for (const a of c.antennas) {
-        s += `${ind(2)}- { name: ${a.name}, bands: [${a.bands.map(x => `"${x}"`).join(', ')}], auto_band_switch: ${a.auto_band_switch === true} }\n`;
+        s += `${ind(2)}- { name: ${JSON.stringify(a.name)}, bands: ${JSON.stringify(a.bands)}, auto_band_switch: ${a.auto_band_switch === true} }\n`;
       }
     }
     s += `\noperating:\n`;
@@ -297,9 +296,14 @@
     '70cm': 432174,
   };
 
+  const availableBand = $derived(
+    Object.keys(FT8_DEFAULT_DIALS).find(name => !cfg?.bands?.some(b => b.name === name))
+  );
   function addBand() {
+    const name = availableBand;
+    if (!name) return;
     cfg.bands = [...(cfg.bands || []),
-                 { name: '20m', freq_khz: 14074, freq_khz_ft4: 14080 }];
+                 { name, freq_khz: FT8_DEFAULT_DIALS[name], freq_khz_ft4: FT4_DEFAULT_DIALS[name] ?? null }];
   }
   function removeBand(i) { cfg.bands = cfg.bands.filter((_, j) => j !== i); }
 
@@ -461,7 +465,7 @@
 
       <!-- Bänder (definieren erst die Frequenzen) -->
       <section>
-        <h3>{t('cfg.bands')}<button class="add" onclick={addBand}>{t('cfg.add_band')}</button></h3>
+        <h3>{t('cfg.bands')}<button class="add" onclick={addBand} disabled={!availableBand}>{t('cfg.add_band')}</button></h3>
         {#each cfg.bands as b, i}
           {@const ft4Default = FT4_DEFAULT_DIALS[b.name]}
           <!-- FT8-Reihe (immer vorhanden) -->

@@ -49,6 +49,7 @@ function scheduleQsoCheck() {
 }
 
 let soundEnabled = true;
+let audioContext;
 
 export function setSoundEnabled(on) { soundEnabled = on; }
 export function isSoundEnabled() { return soundEnabled; }
@@ -56,7 +57,7 @@ export function isSoundEnabled() { return soundEnabled; }
 function chime(freqHz = 880, durationMs = 240) {
   if (!soundEnabled) return;
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -65,6 +66,10 @@ function chime(freqHz = 880, durationMs = 240) {
     gain.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + durationMs / 1000);
     osc.connect(gain).connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start();
     osc.stop(ctx.currentTime + durationMs / 1000);
   } catch { /* AudioContext blocked until user gesture — ok */ }

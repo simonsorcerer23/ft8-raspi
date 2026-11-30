@@ -14,10 +14,6 @@
     rig:      { model: 'ic705', serial_device: '/dev/serial/by-id/usb-Icom_Inc._IC-705-if00',
                 cat_baud: null, max_power_w: null },   // null = Werkswert des Rig-Profils
     antennas: [{ name: 'main', bands: ['20m', '40m'] }],
-    bands: [
-      { name: '20m', freq_khz: 14074, freq_khz_ft4: 14080, antenna: 'main' },
-      { name: '40m', freq_khz: 7074,  freq_khz_ft4: 7047,  antenna: 'main' },
-    ],
     qrz: { user: '', password: '' },
   });
   let saving = $state(false);
@@ -60,26 +56,20 @@
     const c = cfg;
     const qrzEnabled = !!(c.qrz.user && c.qrz.password);
     return `operator:
-  callsign: ${c.operator.callsign.toUpperCase()}
-${c.operator.default_locator ? `  default_locator: ${c.operator.default_locator}\n` : ''}  default_power_w: ${c.operator.default_power_w}
+  callsign: ${JSON.stringify(c.operator.callsign.toUpperCase())}
+${c.operator.default_locator ? `  default_locator: ${JSON.stringify(c.operator.default_locator)}\n` : ''}  default_power_w: ${c.operator.default_power_w}
 
 rig:
   model: ${c.rig.model}
-  serial_device: "${c.rig.serial_device}"
+  serial_device: ${JSON.stringify(c.rig.serial_device)}
 ${c.rig.cat_baud ? `  cat_baud: ${c.rig.cat_baud}\n` : ''}
-bands:
-${c.bands.map(b => {
-  const ft4 = b.freq_khz_ft4 ? `, freq_khz_ft4: ${b.freq_khz_ft4}` : '';
-  return `  - { name: "${b.name}", freq_khz: ${b.freq_khz}${ft4}, antenna: ${b.antenna} }`;
-}).join('\n')}
-
 antennas:
-${c.antennas.map(a => `  - { name: ${a.name}, bands: [${a.bands.map(x => `"${x}"`).join(', ')}] }`).join('\n')}
+${c.antennas.map(a => `  - { name: ${JSON.stringify(a.name)}, bands: ${JSON.stringify(a.bands)} }`).join('\n')}
 
 integrations:
   qrz:
     enabled: ${qrzEnabled}
-${qrzEnabled ? `    user: ${c.qrz.user}\n    password: ${c.qrz.password}\n` : ''}  psk_reporter:
+${qrzEnabled ? `    user: ${JSON.stringify(c.qrz.user)}\n    password: ${JSON.stringify(c.qrz.password)}\n` : ''}  psk_reporter:
     enabled: true
     upload_decodes: true
 `;
@@ -156,11 +146,7 @@ ${qrzEnabled ? `    user: ${c.qrz.user}\n    password: ${c.qrz.password}\n` : ''
         <span>{t('wiz.bands')}</span>
         <input type="text" value={cfg.antennas[0].bands.join(', ')}
                onchange={(e) => {
-                 // Setzt nur die Antennen-Abdeckung. cfg.bands bleibt
-                 // unangetastet: der komplette Bandplan kommt als Default
-                 // aus dem Backend (DEFAULT_BAND_DIALS) und ist physikalisch
-                 // fix. Was sendbar ist, ergibt sich aus dieser Abdeckung
-                 // plus Lizenzklasse — nicht daraus, welche Baender existieren.
+                 // Die Konfiguration behaelt ihren Bandplan und setzt nur die Antennenabdeckung.
                  cfg.antennas[0].bands = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
                }}
                placeholder="20m, 40m"/>

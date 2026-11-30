@@ -64,7 +64,12 @@
     _detachers = [() => clearInterval(t1), () => clearInterval(t2), ds, dd];
   }
   function stopBoot() { _detachers.forEach((f) => f()); _detachers = []; }
-  function handleAuthed() { authed = true; startBoot(); }
+  async function handleAuthed() {
+    authed = true;
+    startBoot();
+    const setup = await checkSetup();
+    if (authed) needsSetup = setup;
+  }
 
   // Pi-Identität in den Titel: mehrere Boxen unterscheidbar machen.
   // Quelle ist die URL die der User benutzt (Tailscale-DNS, .local, oder IP).
@@ -103,10 +108,7 @@
         .then(() => { if (!authed) handleAuthed(); })
         .catch(() => { /* 401 erwartet — Maske bleibt */ });
     }
-    (async () => {
-      needsSetup = await checkSetup();
-      if (authed) startBoot();
-    })();
+    else handleAuthed();
     return () => {
       window.removeEventListener('ft8-auth-required', onAuthRequired);
       stopBoot();

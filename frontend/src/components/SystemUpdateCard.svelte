@@ -20,6 +20,7 @@
   let triggering = $state(false);
   let triggerMsg = $state(null);
   let pollTimer = null;
+  let destroyed = false;
 
   async function refresh() {
     try {
@@ -31,6 +32,7 @@
   }
 
   function reschedule() {
+    if (destroyed) return;
     if (pollTimer) clearTimeout(pollTimer);
     const delay = (info?.update_in_progress) ? 3000 : 30000;
     pollTimer = setTimeout(async () => {
@@ -70,7 +72,10 @@
     reschedule();
   });
 
-  onDestroy(() => { if (pollTimer) clearTimeout(pollTimer); });
+  onDestroy(() => {
+    destroyed = true;
+    if (pollTimer) clearTimeout(pollTimer);
+  });
 </script>
 
 <section class="card">
