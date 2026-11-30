@@ -37,6 +37,10 @@ CODE2ISO = {
     "HB9": "CH", "UR": "UA", "LZ": "BG", "5B": "CY", "ES": "EE", "F": "FR",
     "SV": "GR", "EI": "IE", "I": "IT", "9H": "MT", "3A": "MC", "LA": "NO",
     "YU": "RS", "EA": "ES", "SM": "SE", "TA": "TR", "EW": "BY", "UA": "RU",
+    "G": "GB",
+    # Geografische Ausschlüsse ohne Eintrag in der Lizenzmatrix.
+    # Kein Rückschluss auf CEPT-Mitgliedschaft oder Gastlizenz.
+    "outside:AD": "AD", "outside:AL": "AL", "outside:SM": "SM",
 }
 
 OUT_PATH = (Path(__file__).resolve().parent.parent

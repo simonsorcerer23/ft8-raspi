@@ -342,6 +342,10 @@ def detect_from_gps(lat: float | None, lon: float | None) -> str | None:
     ]
     if not cand:
         return None
+    borders = _borders()
+    if any(code.startswith("outside:") and _point_in_rings(rings, lon, lat)
+           for code, rings in borders.items()):
+        return None
     if len(cand) == 1:
         return cand[0]
 
@@ -350,7 +354,6 @@ def detect_from_gps(lat: float | None, lon: float | None) -> str | None:
     if micro:
         return min(micro, key=_bbox_area)
 
-    borders = _borders()
     # 2. Polygon-Containment
     hits = [c for c in cand if c in borders and _point_in_rings(borders[c], lon, lat)]
     if hits:
@@ -374,7 +377,8 @@ def cept_compliance(
     Klartext-Grund fuer die UI / den Lock-Banner. Datengrundlage:
     DARC-PDF 2026-05-16, Spalte "Short-term w/o guest licence".
     """
-    if not country_code or country_code == home_country:
+    country_code = country_code.upper() if country_code else None
+    if not country_code or country_code == home_country.upper():
         # Keine DX-Aktivität oder Heimat → keine CEPT-Pruefung noetig
         return (True, None)
     info = COUNTRIES.get(country_code)
@@ -388,11 +392,11 @@ def cept_compliance(
         return (False, _t("cept.unknown_country", code=country_code))
     if info.cept_suspended:
         return (False, _t("cept.suspended", name=info.name))
-    if license_class == "A":
+    if license_class.upper() == "A":
         if info.cept_class_a_allowed:
             return (True, None)
         return (False, _t("cept.class_a_needs_guest", name=info.name))
-    if license_class == "E":
+    if license_class.upper() == "E":
         if info.cept_class_e_allowed:
             return (True, None)
         return (False, _t("cept.class_e_blocked", name=info.name))
@@ -403,7 +407,8 @@ def cept_compliance(
 def cept_power_cap(country_code: str | None, home_country: str) -> int | None:
     """Max-Power-Cap (15m Full, DARC-PDF) fuer CEPT-Gastbetrieb im
     operating-country. None = kein Cap (Heimat oder Land nicht in DB)."""
-    if not country_code or country_code == home_country:
+    country_code = country_code.upper() if country_code else None
+    if not country_code or country_code == home_country.upper():
         return None
     info = COUNTRIES.get(country_code)
     if info is None:

@@ -403,3 +403,19 @@ def test_unknown_country_blocked():
     """Country-Code der nicht in cept.py-DB ist → blocked."""
     cfg = _app_config(license_class="A", current_op_country="XX")
     assert cfg.can_tx_on("15m") is False
+
+
+@pytest.mark.parametrize(("lat", "lon", "land"), [
+    (51.126, 1.312, "G"),     # Dover gegenüber Frankreich
+    (54.597, -5.93, "G"),     # Belfast im überlappenden Gebiet
+    (42.506, 1.521, None),    # Andorra zwischen Frankreich und Spanien
+    (43.94, 12.45, None),     # San Marino innerhalb Italiens
+    (41.327, 19.819, None),   # Albanien ausserhalb der hinterlegten Lizenzmatrix
+])
+def test_gps_borders_do_not_attribute_places_to_neighbouring_countries(lat, lon, land):
+    assert detect_from_gps(lat, lon) == land
+
+
+def test_cept_accepts_lowercase_country_codes():
+    assert cept_compliance("g", "dl", "a") == cept_compliance("G", "DL", "A")
+    assert cept_power_cap("g", "dl") == cept_power_cap("G", "DL")
