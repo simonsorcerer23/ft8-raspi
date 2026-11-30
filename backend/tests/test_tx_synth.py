@@ -126,3 +126,19 @@ def test_ft4_decoder_does_not_pick_up_ft8_signal() -> None:
     results = decode_slot_ft4(slot)
     # Either zero decodes, or definitely not the FT8 message verbatim.
     assert "CQ DK9XR JN58" not in [r.message.strip() for r in results]
+
+
+@pytest.mark.parametrize("synth", [synth_message, synth_message_ft4])
+@pytest.mark.parametrize("amplitude", [0.0, -0.1, float("inf"), float("nan")])
+def test_invalid_amplitude_does_not_generate_audio(synth, amplitude) -> None:
+    from ft8_appliance.decode.ft8_native import FT8EncodeError
+
+    with pytest.raises(FT8EncodeError):
+        synth("CQ DK9XR JN58", amplitude=amplitude)
+
+
+def test_subtract_requires_complete_samples() -> None:
+    from ft8_appliance.decode.ft8_native import subtract_message
+
+    with pytest.raises(ValueError, match="whole 16-bit samples"):
+        subtract_message(b"\0", "CQ DK9XR JN58", freq_hz=1500, dt_s=0.0)

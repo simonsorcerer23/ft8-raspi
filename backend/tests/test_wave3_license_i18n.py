@@ -44,6 +44,8 @@ def test_klasse_n_darf_nicht_160m() -> None:
     ("A", 1860, 75),
     ("E", 1900, 10),    # drittes Segment: beide 10 W
     ("A", 1950, 10),
+    ("A", 2000, None),
+    ("E", 1809.9, None),
 ])
 def test_160m_cap_haengt_am_segment(cls, khz, expected) -> None:
     assert max_power_for(cls, "160m", khz) == expected

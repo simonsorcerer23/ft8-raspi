@@ -462,6 +462,8 @@ def synth_message_ft4(
 def subtract_message(pcm: bytes, text: str, freq_hz: float, dt_s: float) -> bytes:
     """Testzugang (2026-09-06): decodierte Nachricht kohaerent aus dem Slot
     subtrahieren; liefert das Residuum als int16-PCM."""
+    if len(pcm) % 2:
+        raise ValueError("PCM must contain whole 16-bit samples")
     buf = ffi.new("int16_t[]", len(pcm) // 2)
     ffi.memmove(buf, pcm, len(pcm))
     rc = lib.ft8_shim_subtract_message(buf, len(pcm) // 2, text.encode("ascii"), float(freq_hz), float(dt_s))

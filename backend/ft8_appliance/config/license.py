@@ -101,10 +101,11 @@ def max_power_for(
     """
     if not is_band_allowed(license_class, band):
         return None
-    if freq_khz is not None:
-        for lo, hi, caps in _SEGMENT_MAX_POWER_W.get(band, ()):
-            if lo <= freq_khz < hi and license_class in caps:
-                return caps[license_class]
+    if freq_khz is not None and band in _SEGMENT_MAX_POWER_W:
+        for lo, hi, caps in _SEGMENT_MAX_POWER_W[band]:
+            if lo <= freq_khz < hi:
+                return caps.get(license_class)
+        return None
     specific = _BAND_SPECIFIC_MAX_POWER_W.get((license_class, band))
     if specific is not None:
         return specific

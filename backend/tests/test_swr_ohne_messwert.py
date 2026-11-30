@@ -60,7 +60,7 @@ def test_guter_wert_laesst_durch():
 
 def test_orchestrator_erfindet_keinen_ersatzwert():
     """Der Kern: 1,0 waere eine Messung, die nie stattgefunden hat."""
-    q = inspect.getsource(orch_mod.Orchestrator._refresh_hardware_state)
+    q = inspect.getsource(orch_mod.Orchestrator._hardware_snapshot)
     assert "swr=self._swr_fuer_guard(rig)," in q
     assert "else 1.0" not in q
     # Seit 2026-11-14 entscheidet _swr_fuer_guard: beim Icom der Schnappschuss

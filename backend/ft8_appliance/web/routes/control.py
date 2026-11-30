@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ... import i18n as _i18n
 from ...runtime import Orchestrator
@@ -150,7 +150,7 @@ async def set_freq(
 
 
 class SetModeRequest(BaseModel):
-    mode: str
+    mode: str = Field(pattern=r"^[A-Z][A-Z0-9]*$")
     bandwidth_hz: int = 2700
 
 
@@ -443,7 +443,7 @@ async def switch_band(
             ok=False, state=orch.status().state,
             detail=f"band {req.band} not configured",
         )
-    freq_hz = band_cfg.freq_khz * 1000
+    freq_hz = band_cfg.freq_for_mode(orch.config.operating.mode) * 1000
     try:
         await orch.handle_set_freq(freq_hz)
         # PKTUSB (= IC-7300 "USB-D") statt Plain-USB — sonst routet das

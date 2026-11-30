@@ -603,6 +603,10 @@ class StateMachine:
         return out
 
     # ------------------------------------------------------------------ events
+    def discard_pending_tx(self) -> None:
+        """Nur Sendungen verwerfen, zum Beispiel nach einem Betriebswechsel."""
+        self._pending[:] = [action for action in self._pending if action.kind != "TX_MESSAGE"]
+
     def on_user_start_cq(self, hw: HardwareState) -> None:
         if not self._check_guards(hw):
             return
@@ -635,6 +639,7 @@ class StateMachine:
         # Report, tastete die Station noch bis zu dreimal ein RR73.
         self.ctx.recent_logged.clear()
         self.ctx.recent_qso_ctx.clear()
+        self.discard_pending_tx()
         self._pending.append(Action("STOP_TX", {}))
 
     def on_user_skip_qso(self) -> None:
@@ -644,6 +649,7 @@ class StateMachine:
         """
         self.qso = None
         self.state = State.IDLE
+        self.discard_pending_tx()
         self._pending.append(Action("STOP_TX", {}))
 
     def on_user_reset_lock(self) -> None:
@@ -3170,6 +3176,8 @@ class StateMachine:
 
     # ------------------------------------------------------------------ guard plumbing
     def _check_guards(self, hw: HardwareState) -> bool:
+        if self.state is State.TX_LOCKED:
+            return False
         results = evaluate(hw, self.limits)
         bad = first_failure(results)
         if bad is None:

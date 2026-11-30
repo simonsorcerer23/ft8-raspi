@@ -126,3 +126,23 @@ async def test_gps_snapshot_tracks_emit() -> None:
         except asyncio.CancelledError:
             pass
         await client.close()
+
+
+async def test_canceled_ptt_permission_does_not_key_mock_rig() -> None:
+    async with MockRigctld() as server:
+        client = RigctldClient(host="127.0.0.1", port=server.port)
+        try:
+            assert not await client.set_ptt(True, freigabe=lambda: False)
+            assert not await client.get_ptt()
+        finally:
+            await client.close()
+
+
+def test_cat_api_accepts_only_a_single_mode_name() -> None:
+    from pydantic import ValidationError
+    from ft8_appliance.web.routes.control import SetModeRequest
+
+    assert SetModeRequest(mode="PKTUSB").mode == "PKTUSB"
+    for mode in ("USB\n", "USB\r", "USB LSB", ""):
+        with pytest.raises(ValidationError):
+            SetModeRequest(mode=mode)

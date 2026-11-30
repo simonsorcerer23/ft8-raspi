@@ -901,23 +901,20 @@ def test_qso_report_closing_after_resend_logs_qso(
     assert sm.qso is None
 
 
-def test_lock_reason_auto_cleared_when_guards_recover(
+def test_lock_reason_persists_until_released(
     sm: StateMachine, good_hw: HardwareState,
 ) -> None:
-    """Wenn Guards wieder gruen werden, soll der Lock-Reason
-    automatisch verschwinden. Sebastian 2026-05-24: nach Band-Switch
-    weg von problematischem Band haengt das Banner sonst ewig im UI."""
-    # Erst kuenstlich einen Lock erzeugen
     bad_hw = HardwareState(antenna_covers_band=False, gps_fix_mode=3)
-    sm._check_guards(bad_hw)
+    assert not sm._check_guards(bad_hw)
     assert sm.state is State.TX_LOCKED
     assert sm.ctx.last_lock_reason is not None
     assert "Antenne" in sm.ctx.last_lock_reason
 
-    # Naechster Check mit gesundem hw → reason muss weg sein
-    sm._check_guards(good_hw)
-    assert sm.ctx.last_lock_reason is None, \
-        "Lock-Reason muss automatisch gecleart werden wenn Guards wieder gruen"
+    assert not sm._check_guards(good_hw)
+    assert sm.ctx.last_lock_code == "guard.antenna"
+    sm.on_user_reset_lock()
+    assert sm._check_guards(good_hw)
+    assert sm.ctx.last_lock_reason is None
 
 
 def test_user_reset_lock_clears_reason_even_when_not_locked(

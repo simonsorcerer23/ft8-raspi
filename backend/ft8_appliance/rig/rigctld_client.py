@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
@@ -99,26 +100,29 @@ class RigctldClient:
         )
 
     async def close(self) -> None:
-        if self._writer is not None:
-            self._writer.close()
+        writer = self._writer
+        self._reader = self._writer = None
+        if writer is not None:
+            writer.close()
             try:
-                await self._writer.wait_closed()
+                await writer.wait_closed()
             except Exception:
                 pass
-        self._reader = self._writer = None
 
     async def _ensure_connected(self) -> None:
         if self._writer is None or self._writer.is_closing():
             await self.connect()
 
     async def _send(self, line: str) -> str:
+        if "\r" in line or "\n" in line:
+            raise ValueError("rigctld command must be a single line")
         await self._ensure_connected()
         assert self._writer is not None and self._reader is not None
-        self._writer.write((line + "\n").encode("ascii"))
-        await self._writer.drain()
         try:
+            self._writer.write((line + "\n").encode("ascii"))
+            await self._writer.drain()
             resp = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
-        except (asyncio.TimeoutError, ConnectionError):
+        except (asyncio.CancelledError, TimeoutError, OSError):
             # Critical: if we time out mid-response, the rigctld reply may
             # arrive later and pollute the buffer — every subsequent _send
             # would then read the WRONG line (response misalignment).
@@ -156,10 +160,12 @@ class RigctldClient:
     async def get_mode(self) -> tuple[str, int]:
         async with self._lock:
             mode = await self._send("m")
+            if mode.startswith("RPRT"):
+                raise RigctldError(f"get mode failed: {mode}")
             assert self._reader is not None
             try:
                 width = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
-            except (asyncio.TimeoutError, ConnectionError):
+            except (asyncio.CancelledError, TimeoutError, OSError):
                 # Same hazard as in _send: a late width-line on the socket
                 # would shift every subsequent read. Drop the socket.
                 await self.close()
@@ -340,20 +346,26 @@ class RigctldClient:
             line = await self._send("v")
         return line.strip() or None
 
-    async def get_split(self) -> bool:
-        # rigctl 's' (get_split_vfo) returns TWO lines: split-state + tx-vfo.
-        # If we don't consume the second line, every subsequent _send reads
-        # a response shifted by one, leading to freq landing in
-        # rfpower_meter, mode getting numeric values, etc.
+    async def get_split(self) -> bool | None:
+        # Split-Zustand und TX-VFO koennen auf einer oder zwei Zeilen stehen.
+        # In beiden Faellen alles lesen, damit die naechste Antwort synchron bleibt.
         async with self._lock:
             line = await self._send("s")
+            if line in ("RPRT -4", "RPRT -11"):  # Hamlib: fehlt im Backend
+                return None
+            state, *tx_vfo = line.split(maxsplit=1)
+            split = self._ja_nein(state, "get split")
+            if tx_vfo:
+                return split
             assert self._reader is not None
             try:
-                await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
-            except (asyncio.TimeoutError, ConnectionError):
+                vfo = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
+                if not vfo:
+                    raise ConnectionError("rigctld closed during get split")
+            except (asyncio.CancelledError, TimeoutError, OSError):
                 await self.close()
                 raise
-        return line.strip().startswith("1")
+        return split
 
     # ------------------------------------------------------------------ setters
     async def set_freq(self, hz: int) -> None:
@@ -366,10 +378,16 @@ class RigctldClient:
             resp = await self._send(f"M {mode} {bandwidth_hz}")
         _check_rprt(resp)
 
-    async def set_ptt(self, on: bool) -> None:
+    async def set_ptt(self, on: bool, *, freigabe: Callable[[], bool] | None = None) -> bool:
         async with self._lock:
+            if on and freigabe is not None:
+                # Stop kann waehrend des Wartens auf den CAT-Socket eingetroffen sein.
+                await self._ensure_connected()
+                if not freigabe():
+                    return False
             resp = await self._send(f"T {1 if on else 0}")
         _check_rprt(resp)
+        return True
 
     async def set_rfpower(self, norm: float) -> None:
         norm = max(0.0, min(1.0, norm))

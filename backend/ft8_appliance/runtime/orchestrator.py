@@ -35,7 +35,7 @@ import sdnotify
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, overload
@@ -852,10 +852,11 @@ class Orchestrator:
     _config_persist_gemeldet_at: float = field(default=0.0, init=False)
     # "Dienst|Konto" -> bis wann der Upload dafuer ruht (Zugangsdaten abgelehnt)
     _konto_pause_bis: dict[str, float] = field(default_factory=dict, init=False)
-    # Zaehlt Stop und Panic. Eine Aussendung, die schon aus der Warteschlange
-    # geholt ist und nur noch auf die Slot-Grenze wartet, vergleicht ihn
-    # danach: Bis 2026-11-14 ging sie auch nach Stop noch hinaus.
+    # Stop, Schutzabschaltungen und Betriebswechsel verwerfen auch TX-Auftraege,
+    # die bereits aus der Warteschlange geholt wurden.
     _stop_nr: int = field(default=0, init=False)
+    _tx_freigabe_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _rig_poll_ausgefallen: bool = field(default=False, init=False)
     _gestartet_mono: float = field(default_factory=time.monotonic, init=False)
     _rig_weg_seit: float = field(default=0.0, init=False)
     _rig_bedient_at: float = field(default=0.0, init=False)
@@ -1330,7 +1331,8 @@ class Orchestrator:
         self._spawn(self.gps.run_forever(), name="gpsd")
         self._spawn(self._slot_loop(), name="slot-loop")
         self._starte_vorab_decode_falls_noetig()
-        self._spawn(self._rig_poll_loop(), name="rig-poll")
+        self._rig_poll_ausgefallen = False
+        self._spawn(self._rig_poll_beaufsichtigen(), name="rig-poll")
         if self.config.operating.mode_watchdog_min > 0:
             self._spawn(self._mode_watchdog_loop(), name="mode-watchdog")
             self._spawn(self._sperr_waechter_loop(), name="sperr-waechter")
@@ -2073,36 +2075,23 @@ class Orchestrator:
         Wenn der target callsign nicht in self.config.operators existiert
         → ValueError.
         """
+        async with self._config_rmw_lock, self._tx_freigabe_lock:
+            await self._switch_operator_locked(callsign)
+
+    async def _switch_operator_locked(self, callsign: str) -> None:
         target = callsign.upper().strip()
         cfg = self.config
         if target not in {op.callsign for op in cfg.operators}:
             raise ValueError(f"unknown operator {target!r}")
         if target == cfg.active_callsign:
             return  # no-op
-        log.info("switch_operator: %s → %s", cfg.active_callsign, target)
-        # Laufenden QSO abbrechen (sonst inkonsistent in DB)
-        if self.state_machine.qso is not None:
-            self.state_machine.qso = None
-            from ..statemachine.states import State as _S
-            self.state_machine.state = _S.IDLE
-            self.state_machine._pending.append(Action("STOP_TX", {}))
-        # Active-Pointer setzen
-        cfg.active_callsign = target
-        new_op = cfg.operator  # die Property zeigt jetzt auf den neuen
-        # State-Machine-Context aktualisieren
-        self.state_machine.ctx.callsign = new_op.callsign
-        self.state_machine.ctx.home_country = new_op.home_country
-        self.state_machine.ctx.current_operating_country = new_op.current_operating_country
-        self.state_machine.ctx.current_operating_suffix = new_op.current_operating_suffix
-        if new_op.default_locator:
-            self.state_machine.ctx.my_grid = new_op.default_locator
-        # Globale Integrations-Config aus dem aktiven Operator spiegeln
-        # (Sebastian sah 2026-05-23: nach Switch zu DO3XR zeigte die UI
-        # immer noch DK9XR's QRZ-Credentials, weil die UI/integrations
-        # auf cfg.integrations.qrz lesen, das war beim Switch nicht
-        # aktualisiert worden).
-        self._sync_global_integrations_from_operator(new_op)
-        # Worked-Sets + Blacklist neu hydratisieren (auf neuen User filtern)
+        self._betrieb_gewechselt()
+        if self._tx_burst_active or self.state_machine.qso is not None:
+            # Den bisherigen Burst vor dem Rufzeichenwechsel beenden.
+            await self.rig.set_ptt(False)
+        self._uebernehme_operator(target, cfg)
+        new_op = cfg.operator
+        # Worked-Sets + Blacklist neu hydratisieren (auf neuen User filtern) (sonst inkonsistent in DB)
         await self._hydrate_from_db()
         self._qrz_historie_laden()
         # Integrations (QRZ, ntfy) neu mit den per-Operator-Credentials
@@ -2131,6 +2120,25 @@ class Orchestrator:
             self._preflight_warn(self.effective_tx_call(new_op)),
             name="preflight-warn",
         )
+
+    def _uebernehme_operator(self, target: str, cfg: AppConfig) -> None:
+        from ..statemachine.states import State
+
+        sm = self.state_machine
+        if sm.qso is not None:
+            sm.qso = None
+            if sm.state is not State.TX_LOCKED:
+                sm.state = State.IDLE
+        sm.ctx.recent_logged.clear()
+        sm.ctx.recent_qso_ctx.clear()
+        cfg.active_callsign = target
+        new_op = cfg.operator
+        sm.ctx.callsign = new_op.callsign
+        sm.ctx.home_country = new_op.home_country
+        sm.ctx.current_operating_country = new_op.current_operating_country
+        sm.ctx.current_operating_suffix = new_op.current_operating_suffix
+        sm.ctx.my_grid = self.aktueller_locator() or ""
+        self._sync_global_integrations_from_operator(new_op)
 
     async def _preflight_warn(self, call: str) -> None:
         """Hintergrund-Check nach Operator-Wechsel → ntfy bei Setup-Luecke."""
@@ -2906,6 +2914,7 @@ class Orchestrator:
         self._tx_aufgeschoben_nr += 1      # Aufgeschobenes verfaellt
         self._stop_nr += 1
         self.state_machine.on_user_stop()
+        self._halte_swr_sperre()
         await self._drain_actions()
         # Stop schaltet beide Schalter aus → ergibt "off"
         self._persist_boot_mode_from_state()
@@ -2921,11 +2930,18 @@ class Orchestrator:
         # startet mit grace=0 + 60-s-Delay + boot_mode-Restore, also kein Fehlalarm.
         self._mode_watchdog_grace_until = time.time() + 120.0
         self.state_machine.on_user_stop()
+        self._halte_swr_sperre()
         await self._drain_actions()
         try:
             await self.rig.set_ptt(False)
         except Exception as exc:
             log.warning("panic: PTT off failed: %s", exc)
+
+    def _halte_swr_sperre(self) -> None:
+        from ..statemachine.states import State
+
+        if self._swr_cut_gesperrt:
+            self.state_machine.state = State.TX_LOCKED
 
     async def handle_reset_lock(self) -> None:
         # Der ALC-Wert wird nur in eigenen Bursts gemessen. Nach einer
@@ -3159,7 +3175,10 @@ class Orchestrator:
 
     async def handle_skip_qso(self) -> None:
         """Drop the current QSO without logging it. Returns to IDLE."""
+        self._stop_nr += 1
+        self._tx_aufgeschoben_nr += 1
         self.state_machine.on_user_skip_qso()
+        self._halte_swr_sperre()
         await self._drain_actions()
         try:
             await self.rig.set_ptt(False)
@@ -3942,6 +3961,9 @@ class Orchestrator:
         empfangen wurde.
         """
         self._betrieb_gewechselt_at = time.time()
+        self._stop_nr += 1
+        self._tx_aufgeschoben_nr += 1
+        self.state_machine.discard_pending_tx()
         self.state_machine.last_decodes = []
 
     def _decodes_vor_wechsel(self, slot_ende: float) -> bool:
@@ -4101,11 +4123,16 @@ class Orchestrator:
         # vorbei, die nur vor dem Tasten urteilen. Ein Burst dauert
         # hoechstens 12,6 s; so lange wird gewartet.
         for _ in range(150):
-            if not self._tx_burst_active:
-                break
+            async with self._tx_freigabe_lock:
+                if not self._tx_burst_active:
+                    await self._set_freq_in_sendepause(hz)
+                    return
             await asyncio.sleep(0.1)
-        else:
-            raise RuntimeError("Frequenzwechsel abgelehnt: eigene Aussendung laeuft noch")
+        raise RuntimeError("Frequenzwechsel abgelehnt: eigene Aussendung laeuft noch")
+
+    async def _set_freq_in_sendepause(self, hz: int) -> None:
+        if hz != self._last_rig.freq_hz:
+            self._betrieb_gewechselt()
         await self.rig.set_freq(hz)
         self._register_app_command("freq_hz", int(hz))
         # Den Schnappschuss gleich mitziehen. Am 2026-11-14 stellte die Box
@@ -4193,7 +4220,8 @@ class Orchestrator:
             log.warning("Betriebsart nicht zurueckstellbar (%s): %s", anlass, exc)
             return
         sm = self.state_machine
-        if sm.state is State.TX_LOCKED and sm.ctx.last_lock_code in ("guard.mode", "guard.split"):
+        if (sm.state is State.TX_LOCKED and not self._swr_cut_gesperrt
+                and sm.ctx.last_lock_code in ("guard.mode", "guard.split")):
             log.info("Sperre wegen Betriebsart aufgehoben, das Rig steht wieder richtig")
             sm.on_user_reset_lock()
             self._push_status()
@@ -4234,13 +4262,18 @@ class Orchestrator:
 
     async def handle_set_mode(self, mode: str, bandwidth_hz: int = 2700) -> None:
         """Wrap rig.set_mode + Echo-Registration fuer Tamper-Detection."""
-        await self.rig.set_mode(mode, bandwidth_hz)
-        # Den Schnappschuss mitziehen, sonst sperrt der mode_guard bis zum
-        # naechsten Poll gegen die alte Betriebsart.
-        if self._last_rig is not None:
-            self._last_rig.mode = mode
-        self._register_app_command("mode", mode)
-        self._register_app_command("bandwidth_hz", int(bandwidth_hz))
+        async with self._tx_freigabe_lock:
+            if self._tx_burst_active:
+                raise RuntimeError(_t("lock.tx_busy"))
+            if mode != self._last_rig.mode:
+                self._betrieb_gewechselt()
+            await self.rig.set_mode(mode, bandwidth_hz)
+            # Den Schnappschuss mitziehen, sonst sperrt der mode_guard bis zum
+            # naechsten Poll gegen die alte Betriebsart.
+            if self._last_rig is not None:
+                self._last_rig.mode = mode
+            self._register_app_command("mode", mode)
+            self._register_app_command("bandwidth_hz", int(bandwidth_hz))
 
     async def _notify_power_over_cap(self, rig_w: int, legal_w: int) -> None:
         """Push: Rig ohne setzbare Leistung steht ueber dem erlaubten Wert."""
@@ -5076,6 +5109,7 @@ class Orchestrator:
                     slot_seconds=slot_s,
                 )
                 t0 = time.time()
+                stop_nr = self._stop_nr
                 decodes = await vorab(tick)
                 dauer = time.time() - t0
                 self._vorab_aktiv_diesen_slot = True
@@ -5096,7 +5130,6 @@ class Orchestrator:
                     # Audio von vor dem Betriebswechsel (_betrieb_gewechselt)
                     decodes = []
                 if decodes:
-                    self._last_decodes = decodes
                     # Was hier verarbeitet wird, darf der regulaere Durchgang
                     # nicht erneut verarbeiten: Er decodiert denselben Slot
                     # und liefert dieselben Nachrichten noch einmal. Die
@@ -5110,10 +5143,19 @@ class Orchestrator:
                     # regulaeren Durchgang, die Reputation haengt an der
                     # Aussendung, nicht an den Decodes. Die Release-Notiz zu
                     # v0.107.0 nennt beide faelschlich mit.)
+                    if (self._in_slot_tick or stop_nr != self._stop_nr
+                            or (self._last_slot is not None and self._last_slot.index >= index)):
+                        continue
+                    await self._refresh_decode_context(decodes)
+                    if (self._in_slot_tick or stop_nr != self._stop_nr
+                            or (self._last_slot is not None and self._last_slot.index >= index)):
+                        continue
+                    self._last_decodes = decodes
                     self._vorab_verarbeitet = (
                         index, {d.message for d in decodes if d.message}
                     )
-                    await self._refresh_decode_context(decodes)
+                    self._hardware_state = self._hardware_snapshot(
+                        self._last_rig, self._hardware_state.cpu_temp_c)
                     self._setze_fern_gate_arm(index)
                     self._setze_zellen_arm()
                     self._setze_schwach_arm()
@@ -5342,6 +5384,7 @@ class Orchestrator:
             pass
 
         # 2. ask decoder for this slot's decodes
+        stop_nr = self._stop_nr
         try:
             decodes = await self.decode_source(tick)
         except Exception as exc:
@@ -5430,6 +5473,12 @@ class Orchestrator:
         _phasen["zwischen"] = round(time.time() - _t, 3); _t = time.time()
         await self._publish_decodes(decodes)
         _phasen["veroeffentlichen"] = round(time.time() - _t, 3); _t = time.time()
+
+        if stop_nr != self._stop_nr:
+            self._push_status()
+            return
+        self._hardware_state = self._hardware_snapshot(
+            self._last_rig, self._hardware_state.cpu_temp_c)
 
         # 4. drive the state machine — ohne die, die der Vorab-Durchgang
         #    fuer diesen Slot bereits verarbeitet hat.
@@ -5597,6 +5646,8 @@ class Orchestrator:
                      tick.index)
             self._push_status()
             return
+        self._hardware_state = self._hardware_snapshot(
+            self._last_rig, self._hardware_state.cpu_temp_c)
         self.state_machine.ctx.spaete_charge = (
             self._slot_phase_s() > self.config.operating.tx_latency_max_s)
         try:
@@ -9123,6 +9174,16 @@ class Orchestrator:
                  tab.n_anrufe, len(tab.zellen), self.state_machine.ctx.p_cq,
                  int(eingehend), float(cq_s))
 
+    async def _rig_poll_beaufsichtigen(self) -> None:
+        try:
+            await self._rig_poll_loop()
+        finally:
+            self._rig_poll_ausgefallen = True
+            self._stop_nr += 1
+            self._tx_aufgeschoben_nr += 1
+            if self._tx_burst_active:
+                await self._do_stop_tx({})
+
     async def _rig_poll_loop(self) -> None:
         """Refresh the cached rig snapshot every second outside slot-time.
 
@@ -9132,8 +9193,8 @@ class Orchestrator:
         and orchestrator-side hangs that didn't clear PTT.
         """
         ptt_on_since: float | None = None
-        max_ptt_s = float(self.config.operating.max_ptt_s)
         while True:
+            max_ptt_s = float(self.config.operating.max_ptt_s)
             try:
                 self._snapshot_begonnen_at = time.monotonic()
                 self._last_rig = await self.rig.snapshot()
@@ -9894,6 +9955,9 @@ class Orchestrator:
                 return  # bereits in diesem Burst gehandled, nicht spammen
             self._swr_runaway_active = True
             self._swr_cut_gesperrt = True
+            self._stop_nr += 1
+            self._tx_aufgeschoben_nr += 1
+            self.state_machine.discard_pending_tx()
             log.warning(
                 "SWR-Runaway: %.2f >= hard %.2f — forcing PTT off + TX_LOCKED",
                 swr, hard,
@@ -10429,7 +10493,6 @@ class Orchestrator:
         gps = self.gps.snapshot
         rig = self._last_rig
         cpu_temp = _read_cpu_temp()
-        antenna_ok = self._antenna_covers_current_band()
 
         # Decode-Pipeline-band_hint nachfuehren falls der User das Band
         # gewechselt hat. Wirkt sich auf neue Decodes/Heard/Qso-Rows aus.
@@ -10605,6 +10668,13 @@ class Orchestrator:
         # gesetzt — siehe _refresh_worked_sets. Hier nicht jeden Slot
         # neu laden (statische Daten).
 
+        self._hardware_state = self._hardware_snapshot(rig, cpu_temp)
+        self._buche_rauschen(rig)
+        if self._erste_hw_messung_offen:
+            self._erste_hw_messung_offen = False
+            self._loese_startsperre()
+
+    def _hardware_snapshot(self, rig: RigSnapshot, cpu_temp: float | None) -> HardwareState:
         # Synchron heisst: chronyd hat eine Quelle (Stratum 1 bis 15, Leap
         # nicht "Not synchronised"), s. ChronyStatus.synchronisiert. Ohne
         # Quelle meldet chronyc Stratum 0 und Abweichung 0,000 s; das galt
@@ -10612,8 +10682,8 @@ class Orchestrator:
         # geantwortet, ebenfalls nicht synchron.
         chrony_synced = self._chrony is not None and self._chrony.synchronisiert
 
-        self._hardware_state = HardwareState(
-            gps_fix_mode=gps.mode,
+        return HardwareState(
+            gps_fix_mode=self.gps.snapshot.mode,
             # None = chronyc hat nicht geantwortet: unbekannt, nicht 0,0.
             # Der time_guard sperrt dann — ein erfundener Idealwert liess
             # bis 2026-09-06 eine frei laufende Uhr als synchron durchgehen.
@@ -10632,7 +10702,7 @@ class Orchestrator:
             # bedeutet fuer den battery_guard "Netzbetrieb, kein Check".
             # Beim IC-705 im Akkubetrieb kommt hier ein echter Wert an;
             # vorher war er hartkodiert None und der Guard damit tot.
-            battery_v=self._last_rig.battery_v,
+            battery_v=rig.battery_v,
             # None = Sensor nicht lesbar; der temp_guard laesst das passieren
             # statt ueber erfundene 50 Grad zu urteilen.
             cpu_temp_c=cpu_temp,
@@ -10642,14 +10712,14 @@ class Orchestrator:
             # ist damit inert. Wer ihn scharf haben will, muss zuerst die
             # Messung in der Capture-Kette bauen.
             audio_drift_samples=0,
-            antenna_covers_band=antenna_ok,
-            band_allowed_for_license=self._band_allowed_for_license(),
+            antenna_covers_band=self._antenna_covers_current_band(rig),
+            band_allowed_for_license=self._band_allowed_for_license(rig),
             chrony_synced=chrony_synced,
             # Steht das Rig auf einem konfigurierten FT8/FT4-Dial? None =
             # Frequenz unbekannt (Sache des rig_link_guard). Siehe dial_guard:
             # die grobe Banderkennung hat Region-2-Kanten und liess Off-Band-
             # Frequenzen als "80 m"/"40 m" durch.
-            dial_on_configured_freq=self._dial_on_configured_freq(),
+            dial_on_configured_freq=self._dial_on_configured_freq(None if rig is self._last_rig else rig),
             rig_freq_hz=rig.freq_hz,
             rig_betriebsart=rig.mode,
             rig_betriebsart_soll=_rig_profil_von(self.config).digital_mode,
@@ -10666,10 +10736,6 @@ class Orchestrator:
                 else time.monotonic() - self._last_rig_at
             ),
         )
-        self._buche_rauschen(rig)
-        if self._erste_hw_messung_offen:
-            self._erste_hw_messung_offen = False
-            self._loese_startsperre()
 
     def _rx_audio_dbfs(self) -> float | None:
         """RX-Pegel aus dem ALSA-Capture-Strom.
@@ -10827,7 +10893,7 @@ class Orchestrator:
         """
         from ..statemachine.states import State
         sm = self.state_machine
-        if sm.state is not State.TX_LOCKED:
+        if sm.state is not State.TX_LOCKED or self._swr_cut_gesperrt:
             return
         from ..statemachine.guards import evaluate, first_failure
         offen = first_failure(evaluate(self._hardware_state, sm.limits))
@@ -10860,10 +10926,10 @@ class Orchestrator:
         dials: set[int] = set()
         for b in self.config.bands:
             for mode in ("FT8", "FT4"):
-                dials.add(int(b.freq_for_mode(mode)) * 1000)
+                dials.add(b.freq_for_mode(mode) * 1000)
         return dials
 
-    def _dial_on_configured_freq(self) -> bool | None:
+    def _dial_on_configured_freq(self, rig: RigSnapshot | None = None) -> bool | None:
         """Input fuer den dial_guard. None = Rig-Frequenz unbekannt.
 
         Verlangt wird der Dial der *eingestellten Betriebsart*. Bis
@@ -10872,17 +10938,16 @@ class Orchestrator:
         Tamper-Waechter melden. Damit durfte die Box FT4 auf dem FT8-Dial
         senden, und genau das hat sie an diesem Tag getan.
         """
-        hz = self._last_rig.freq_hz
-        # Kurz nach einem eigenen Frequenzbefehl gilt der befohlene Wert:
-        # Ein Poll, der davor begonnen hat, bringt sonst die alte Frequenz
-        # zurueck und sperrt die Station fuer zehn Minuten.
-        if self._dial_gesetzt_hz is not None and time.time() - self._dial_set_at < 5.0:
+        hz = (self._last_rig if rig is None else rig).freq_hz
+        # Nur fuer den gepollten Status gilt kurz der befohlene Wert.
+        # Eine direkte Abfrage vor PTT darf ihn nicht durch einen Sollwert ersetzen.
+        if rig is None and self._dial_gesetzt_hz is not None and time.time() - self._dial_set_at < 5.0:
             hz = self._dial_gesetzt_hz
         if hz is None:
             return None
         tol = self.config.operating.dial_tolerance_hz
         mode = self._valid_digital_mode(self.config.operating.mode)
-        soll = {int(b.freq_for_mode(mode)) * 1000 for b in self.config.bands}
+        soll = {b.freq_for_mode(mode) * 1000 for b in self.config.bands}
         return any(abs(hz - d) <= tol for d in soll)
 
     def _band_for_rig_freq(self, hz: int):
@@ -10902,7 +10967,7 @@ class Orchestrator:
                 return b
         return None
 
-    def _antenna_covers_current_band(self) -> bool:
+    def _antenna_covers_current_band(self, rig: RigSnapshot | None = None) -> bool:
         """Resolve current rig freq to a band name, then check the
         active antenna profile. Returns True if mismatch can't be
         established (no rig freq known yet, no antenna chosen) — those
@@ -10910,11 +10975,12 @@ class Orchestrator:
         """
         if not self._active_antenna:
             return True
-        if self._last_rig.freq_hz is None:
+        hz = (self._last_rig if rig is None else rig).freq_hz
+        if hz is None:
             return True
-        band = _band_from_freq_hz(self._last_rig.freq_hz)
+        band = _band_from_freq_hz(hz)
         if band is None:
-            return True
+            return False
         antenna = next(
             (a for a in self.config.antennas if a.name == self._active_antenna),
             None,
@@ -10923,7 +10989,7 @@ class Orchestrator:
             return True  # invalid name in state — don't lock TX over a config typo
         return band in antenna.bands
 
-    def _band_allowed_for_license(self) -> bool:
+    def _band_allowed_for_license(self, rig: RigSnapshot | None = None) -> bool:
         """Darf der aktive Operator auf dem aktuellen Band ueberhaupt senden?
 
         Deckt Lizenzklasse und CEPT-Auslandsbetrieb ab (``can_tx_on()``).
@@ -10935,16 +11001,17 @@ class Orchestrator:
         hier bewusst egal, weil der antenna_guard das separat und mit
         eigener Begruendung macht; wir fragen nur die Lizenz-Anteile ab.
         """
-        if self._last_rig.freq_hz is None:
+        hz = (self._last_rig if rig is None else rig).freq_hz
+        if hz is None:
             return True
-        band = _band_from_freq_hz(self._last_rig.freq_hz)
+        band = _band_from_freq_hz(hz)
         if band is None:
-            return True
-        from ..config.license import is_band_allowed
+            return False
+        from ..config.license import max_power_for
         from ..integrations.cept import cept_compliance
 
         op = self.config.operator
-        if not is_band_allowed(op.license_class, band):
+        if max_power_for(op.license_class, band, hz / 1000.0) is None:
             return False
         allowed, _reason = cept_compliance(
             op.current_operating_country, op.home_country, op.license_class,
@@ -10960,8 +11027,8 @@ class Orchestrator:
                 # Kommt in dieser Zeit ein Stop, gilt er auch fuer das, was
                 # noch in dieser Liste steht (etwa das CQ nach dem RR73).
                 # Geloggt wird trotzdem, nur gesendet nicht mehr.
-                log.info("TX %r entfaellt: Stop kam, waehrend die vorige "
-                         "Aktion lief", action.payload.get("message", ""))
+                log.info("TX %r entfaellt: Sendeauftrag waehrend der vorigen Aktion verworfen",
+                         action.payload.get("message", ""))
                 continue
             self._action_log.append(LoggedAction(ts=datetime.now(UTC), action=action))
             handler = self._action_handlers.get(action.kind)
@@ -10988,9 +11055,29 @@ class Orchestrator:
         if not payload.get("_aufgeschoben"):
             self._tx_aufgeschoben_nr += 1
         stop_nr = self._stop_nr
+        config = self.config
+        operator = config.active_callsign
+        mode = config.operating.mode
+        erwartete_freq = self._last_rig.freq_hz
+
+        def auftrag_gueltig() -> bool:
+            from ..statemachine.states import State
+
+            return (
+                stop_nr == self._stop_nr
+                and self.config is config
+                and self.config.active_callsign == operator
+                and self.config.operating.mode == mode
+                and self.state_machine.state is not State.TX_LOCKED
+                and not self._swr_cut_gesperrt
+                and not self._rig_poll_ausgefallen
+            )
+
+        if not auftrag_gueltig():
+            return
         audio_freq_hz = float(payload.get("freq_offset_hz", 1500))
-        amplitude = 0.9 * max(0.0, min(1.0, self._audio_gain))
-        payload["audio_gain"] = self._audio_gain
+        audio_gain = self._audio_gain
+        payload["audio_gain"] = audio_gain
         # v0.18.0 Freq-Reputation: bei CQ-Bursts (kind="cq") UND bei der
         # ersten Hunt-Antwort (kind="respond_grid") den (band, bin) tracken.
         # Bei reinem Hunting (Sebastian's typischer Modus) waere die Tabelle
@@ -11042,12 +11129,7 @@ class Orchestrator:
             # Sendestart aus — und drei solche Meldungen in Folge stufen den
             # Decoder zurueck.
             await asyncio.sleep(rest_bis_grenze + 0.02)
-            # In der Wartezeit kann jemand Stop gedrueckt oder ein Waechter
-            # gesperrt haben. Entschieden wurde davor.
-            from ..statemachine.states import State as _State
-            if stop_nr != self._stop_nr or self.state_machine.state is _State.TX_LOCKED:
-                log.info("TX %r entfaellt: waehrend der Wartezeit bis zur "
-                         "Slot-Grenze gestoppt oder gesperrt", text)
+            if not auftrag_gueltig():
                 return
 
         if self._tx_burst_active and text == self._tx_burst_text:
@@ -11063,11 +11145,112 @@ class Orchestrator:
             self.state_machine.on_tx_ausgefallen(payload.get("kind"))
             self._schiebe_tx_auf(payload)
             return
-        if not self._record_tx_start_offset():
-            # B4: Burst mitten im Slot entfaellt — eine Antwort im laufenden
-            # QSO wird aber zur naechsten eigenen Slot-Grenze nachgeholt.
+        if self.playback is None:
+            if self._record_tx_start_offset():
+                self._buche_tx_start(payload, text, audio_freq_hz)
+            else:
+                self._schiebe_tx_auf(payload)
+            return
+
+        spaetestens = self._TX_HARTE_VERSPAETUNG_S
+        if not self._in_slot_tick or self._in_late_ingest:
+            spaetestens = min(spaetestens, config.operating.tx_latency_max_s)
+        phase = self._slot_phase_s()
+        if phase > spaetestens:
+            self._record_tx_start_offset(phase)
             self._schiebe_tx_auf(payload)
             return
+
+        from ..decode.ft8_native import synth_message, synth_message_ft4
+
+        if not math.isfinite(audio_gain) or audio_gain <= 0.0:
+            log.warning("TX entfaellt: ungueltiger Audiopegel")
+            return
+        amplitude = 0.9 * min(1.0, audio_gain)
+        slot = int(time.time() // slot_s)
+        try:
+            synth = synth_message_ft4 if mode == "FT4" else synth_message
+            pcm = synth(text, audio_freq_hz, amplitude)
+        except Exception as exc:
+            log.error("TX-Audio konnte nicht erzeugt werden: %s", exc)
+            return
+
+        async with self._tx_freigabe_lock:
+            if not auftrag_gueltig():
+                return
+            if self._tx_burst_active:
+                if text != self._tx_burst_text:
+                    self.state_machine.on_tx_ausgefallen(payload.get("kind"))
+                    self._schiebe_tx_auf(payload)
+                return
+
+            rig = await self._lies_rig_vor_tx()
+            if not auftrag_gueltig() or rig is None or rig.ptt:
+                return
+            hw = self._hardware_snapshot(rig, self._hardware_state.cpu_temp_c)
+            if not self.state_machine._check_guards(hw):
+                await self._do_stop_tx({})
+                return
+            if rig.freq_hz != erwartete_freq:
+                log.info("TX entfaellt: Rig-Frequenz hat sich seit der Entscheidung geaendert")
+                return
+
+            def freigabe() -> bool:
+                return (
+                    auftrag_gueltig()
+                    and int(time.time() // slot_s) == slot
+                    and self._slot_phase_s() <= spaetestens
+                )
+
+            if int(time.time() // slot_s) != slot:
+                return
+            phase = self._slot_phase_s()
+            if not self._record_tx_start_offset(phase) or phase > spaetestens:
+                self._schiebe_tx_auf(payload)
+                return
+            self._tx_burst_active = True
+            self._tx_burst_text = text
+            try:
+                if not await self.rig.set_ptt(True, freigabe=freigabe):
+                    self._tx_burst_active = False
+                    return
+                self._ptt_on_at = time.monotonic()
+            except (asyncio.CancelledError, Exception) as exc:
+                # Eine fehlende CAT-Antwort beweist nicht, dass PTT aus ist.
+                await self._do_stop_tx({})
+                self._tx_burst_active = False
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                log.error("PTT konnte nicht freigegeben werden: %s", exc)
+                return
+
+        try:
+            if auftrag_gueltig():
+                self._buche_tx_start(payload, text, audio_freq_hz)
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, self.playback.play, pcm)
+        except Exception as exc:
+            log.error("playback failed mid-burst: %s", exc)
+        finally:
+            await self._do_stop_tx({})
+            self._tx_burst_active = False
+
+    async def _lies_rig_vor_tx(self) -> RigSnapshot | None:
+        try:
+            # Diese Werte sind sicherheitsrelevant und koennen sich auch am VFO
+            # aendern. Der normale Status-Poll liest zusaetzlich viele CAT-Werte.
+            ptt = await self.rig.get_ptt()
+            mode, _ = await self.rig.get_mode()
+            split = await self.rig.get_split()
+            hz = await self.rig.get_freq()
+        except Exception as exc:
+            log.warning("TX entfaellt: Rig-Zustand vor PTT nicht lesbar: %s", exc)
+            return None
+        rig = self._last_rig
+        return replace(rig, freq_hz=hz, mode=mode,
+                       split_on=rig.split_on if split is None else split, ptt=ptt)
+
+    def _buche_tx_start(self, payload: dict, text: str, audio_freq_hz: float) -> None:
         # Erst hier steht fest, dass wirklich gesendet wird. Vorher gebucht
         # zaehlte jede verworfene Aussendung als Frequenz-Versuch (der Nenner
         # der Reputation war zu gross), und _last_tx_message_at markierte die
@@ -11101,63 +11284,6 @@ class Orchestrator:
                 meta["tx_offset_s"] = round(self._tx_start_offsets_s[-1], 3)
         except Exception:
             pass
-
-        if self.playback is None:
-            return  # noop in dev / tests
-
-        # FT4 uses a different synth function and shorter symbols.
-        from ..decode.ft8_native import synth_message, synth_message_ft4
-        mode = getattr(self.config.operating, "mode", "FT8")
-        try:
-            if mode == "FT4":
-                pcm = synth_message_ft4(text, audio_freq_hz, amplitude)
-            else:
-                pcm = synth_message(text, audio_freq_hz, amplitude)
-        except Exception as exc:
-            log.error("FT8 synth failed for %r: %s", text, exc)
-            return
-
-        if self._tx_burst_active and text == self._tx_burst_text:
-            log.info("TX %r laeuft bereits — doppelter Ausloeser ignoriert", text)
-            return
-        if self._tx_burst_active:
-            log.warning("TX %r verworfen: ein Burst laeuft noch — die State-Machine sendet an der naechsten Grenze", text)
-            self.state_machine.on_tx_ausgefallen(payload.get("kind"))
-            self._schiebe_tx_auf(payload)
-            return
-        loop = asyncio.get_running_loop()
-        self._tx_burst_active = True
-        self._tx_burst_text = text
-        try:
-            await self.rig.set_ptt(True)
-            # Mark PTT-On-Zeitpunkt fuer Settling-Period im SWR-Live-Cut.
-            self._ptt_on_at = time.monotonic()
-        except Exception as exc:
-            # Ein Fehler heisst NICHT "das Rig sendet nicht". Bei einem
-            # Timeout ist nur die Antwort ausgeblieben — das Kommando kann
-            # angekommen und PTT getastet sein. Ohne defensives Ausschalten
-            # bliebe hier ein Dauertraeger stehen, denn der finally-Block
-            # unten wird nie erreicht.
-            log.error("set_ptt(True) failed: %s — aborting TX, forcing PTT off", exc)
-            self._tx_burst_active = False
-            try:
-                await self.rig.set_ptt(False)
-            except Exception as off_exc:
-                log.error("defensives set_ptt(False) fehlgeschlagen: %s", off_exc)
-            return
-        try:
-            # ALSA write is blocking; push to default executor so the slot
-            # loop, rig poll, and SSE streams stay responsive during the
-            # ~12.6 s burst.
-            await loop.run_in_executor(None, self.playback.play, pcm)
-        except Exception as exc:
-            log.error("playback failed mid-burst: %s", exc)
-        finally:
-            try:
-                await self.rig.set_ptt(False)
-            except Exception as exc:
-                log.error("set_ptt(False) post-TX failed: %s", exc)
-            self._tx_burst_active = False
 
     # Antworten im laufenden QSO, die nachgeholt werden, wenn sie zu spaet im
     # Slot faellig wurden. Der erste Anruf (respond_grid) gehoert nicht dazu —
@@ -11238,7 +11364,7 @@ class Orchestrator:
     # Aussendung mehr (FT8-Burst 12,64 s im 15-s-Slot, FT4 5,04 s in 7,5 s).
     _TX_HARTE_VERSPAETUNG_S: typing.ClassVar[float] = 2.4
 
-    def _record_tx_start_offset(self) -> bool:
+    def _record_tx_start_offset(self, phase: float | None = None) -> bool:
         """TX-Start-Versatz messen; bei slot-getriebenem TX den Decoder
         zurueckschalten, wenn er den Sendestart zu spaet macht.
 
@@ -11260,7 +11386,8 @@ class Orchestrator:
         Partners (qso_max_cq_resends). Der weggelassene Burst kostet also
         nichts, was er haette bringen koennen.
         """
-        phase = self._slot_phase_s()
+        if phase is None:
+            phase = self._slot_phase_s()
         self._tx_start_offsets_s.append(round(phase, 3))
         del self._tx_start_offsets_s[:-10]
         op = self.config.operating

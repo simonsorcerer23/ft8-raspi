@@ -304,3 +304,33 @@ def test_kein_operator_geheimnis_verlaesst_die_api() -> None:
     assert red.operators[0].eqsl_user == "dk9xr"
     assert list(red.operators[0].eqsl_konten) == ["DK9XR/MM"]
     assert red.operators[0].eqsl_konten["DK9XR/MM"].user == "DK9XR/MM"
+
+
+def test_maskierte_zentrale_und_wlan_gehen_beim_speichern_nicht_verloren() -> None:
+    from ft8_appliance.config.models import ZentraleConfig
+    from ft8_appliance.web.routes.config import _redact_secrets, auf_laufende_legen
+
+    current = _two_op_config()
+    current.zentrale = ZentraleConfig(url="https://zentrale.example.invalid", token="test-token")
+    redacted = _redact_secrets(current)
+    assert redacted.zentrale.token is None
+    assert current.zentrale.token == "test-token"
+    raw = {
+        "zentrale": redacted.zentrale.model_dump(),
+        "network": {
+            "wifi_priority": [
+                {"ssid": "Dad-Phone", "psk": None},
+                {"ssid": "Offenes-Netz"},
+                {"ssid": "Heimnetz", "psk": "new-test-psk"},
+            ],
+        },
+    }
+    updated = AppConfig.model_validate(auf_laufende_legen(preserve_secrets(raw, current), current))
+    assert updated.zentrale.token == current.zentrale.token
+    assert updated.network.wifi_priority[0].psk == current.network.wifi_priority[1].psk
+    assert updated.network.wifi_priority[1].psk is None
+    assert updated.network.wifi_priority[2].psk == "new-test-psk"
+
+    raw = {"zentrale": {"url": "https://andere.example.invalid"}}
+    moved = AppConfig.model_validate(auf_laufende_legen(preserve_secrets(raw, current), current))
+    assert moved.zentrale.token is None

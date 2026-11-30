@@ -57,6 +57,11 @@ def _cfg(*, license_class="A", bands=("20m",), default_power_w=50, **op_kw) -> A
 def _orch(cfg: AppConfig, decode_source=None, freq_hz=14_074_000) -> Orchestrator:
     rig = AsyncMock()
     rig.snapshot = AsyncMock(return_value=RigSnapshot(freq_hz=freq_hz))
+    rig.get_freq.return_value = freq_hz
+    rig.get_mode.return_value = ("PKTUSB", 2700)
+    rig.get_ptt.return_value = False
+    rig.get_split.return_value = False
+    rig.set_ptt.return_value = True
     gps = AsyncMock()
     gps.snapshot = type("S", (), {"mode": 3, "lat": None, "lon": None, "ts": None,
                                   "lock_for_min": None, "satellites_used": None})()
@@ -284,8 +289,7 @@ async def test_stop_haelt_eine_schon_abgeholte_aussendung_auf(monkeypatch):
                 o._stop_nr += 1
                 sm.on_user_stop()
     o.playback = _Play()
-    phasen = iter([0.6, 0.6, 13.3, 0.02, 0.02, 0.02])
-    monkeypatch.setattr(o, "_slot_phase_s", lambda: next(phasen, 0.02))
+    monkeypatch.setattr(o, "_slot_phase_s", lambda: 0.02)
     echt = asyncio.sleep
 
     async def _schlaf(s):
@@ -691,3 +695,113 @@ async def test_operatorwechsel_setzt_die_haelfte_der_hoechstleistung(rig_model, 
     await o.switch_operator("DO3XR")
     await asyncio.sleep(0)
     assert o._tx_power_w == erwartet_w
+
+
+# ---------------------------------------------------------------------------
+# Letzte Sendeentscheidung vor PTT
+
+def test_nachklang_bleibt_bei_tx_locked_stumm():
+    o = _orch(_cfg())
+    sm = o.state_machine
+    sm.ctx.recent_logged["W1AW"] = (time.time() + 60, 1500, 0)
+    sm.state = State.TX_LOCKED
+    sm.ctx.last_lock_reason = "SWR-Live-Cut"
+    sm.on_decodes(HardwareState(swr=1.0), [_d("W1AW", "DK9XR", "DK9XR W1AW R-12")])
+    sm.on_user_start_cq(HardwareState(swr=1.0))
+    assert not [a for a in sm.drain_actions() if a.kind == "TX_MESSAGE"]
+    assert sm.state is State.TX_LOCKED
+    assert sm.ctx.last_lock_reason == "SWR-Live-Cut"
+
+
+@pytest.mark.parametrize("stoerung", ["swr_cut", "vfo", "frequenzwechsel", "poll"])
+async def test_veralteter_tx_auftrag_tastet_ptt_nicht(monkeypatch, stoerung):
+    from types import SimpleNamespace
+
+    o = _orch(_cfg(bands=("20m", "15m")))
+    await o._refresh_hw_for_control()
+    from unittest.mock import Mock
+
+    play = Mock()
+    o.playback = SimpleNamespace(play=play)
+    wartend = asyncio.Event()
+    weitermachen = asyncio.Event()
+    schlaf = asyncio.sleep
+    phase = 14.0
+
+    async def slotgrenze(delay):
+        if abs(delay - 1.02) < 0.001:
+            wartend.set()
+            await weitermachen.wait()
+        else:
+            await schlaf(delay)
+
+    monkeypatch.setattr(orch_mod.asyncio, "sleep", slotgrenze)
+    monkeypatch.setattr(o, "_slot_phase_s", lambda: phase)
+    tx = asyncio.create_task(o._do_tx_message({
+        "message": "CQ DK9XR JN58", "kind": "cq", "freq_offset_hz": 1500,
+    }))
+    await asyncio.wait_for(wartend.wait(), 1)
+    if stoerung == "swr_cut":
+        o._tx_burst_active = True
+        o._last_rig.swr = 9.0
+        o._check_swr_warn()
+        assert o._swr_cut_gesperrt
+        o._tx_burst_active = False
+        o._last_rig.swr = 1.0
+        await o.handle_stop()
+        assert o.state_machine.state is State.TX_LOCKED
+    elif stoerung == "vfo":
+        # Der Rig-Poll hat den von Hand geaenderten Dial noch nicht gesehen.
+        o.rig.get_freq.return_value = 21_074_000
+    elif stoerung == "frequenzwechsel":
+        await o.handle_set_freq(21_074_000)
+        o.rig.get_freq.return_value = 21_074_000
+    else:
+        async def poll_stirbt():
+            raise RuntimeError("Rig-Poll ausgefallen")
+
+        monkeypatch.setattr(o, "_rig_poll_loop", poll_stirbt)
+        with pytest.raises(RuntimeError, match="Rig-Poll"):
+            await o._rig_poll_beaufsichtigen()
+
+    phase = 0.02
+    weitermachen.set()
+    await asyncio.wait_for(tx, 2)
+    assert not any(c.args == (True,) for c in o.rig.set_ptt.await_args_list)
+    play.assert_not_called()
+
+
+async def test_rig_poll_failure_ends_an_owned_burst(monkeypatch):
+    o = _orch(_cfg())
+    o._tx_burst_active = True
+
+    async def failing_poll():
+        raise RuntimeError("Rig-Poll ausgefallen")
+
+    monkeypatch.setattr(o, "_rig_poll_loop", failing_poll)
+    with pytest.raises(RuntimeError, match="Rig-Poll"):
+        await o._rig_poll_beaufsichtigen()
+    assert o._rig_poll_ausgefallen
+    o.rig.set_ptt.assert_awaited_once_with(False)
+
+
+async def test_valid_burst_keys_ptt_only_during_audio(monkeypatch):
+    from types import SimpleNamespace
+
+    from ft8_appliance.rig import RigctldClient
+    from tests.mocks.mock_rigctld import MockRigctld
+
+    o = _orch(_cfg())
+    monkeypatch.setattr(o, "_slot_phase_s", lambda: 0.02)
+    async with MockRigctld() as rig:
+        client = RigctldClient(host="127.0.0.1", port=rig.port)
+        o.rig = client
+        ptt_during_audio = []
+        o.playback = SimpleNamespace(play=lambda pcm: ptt_during_audio.append(bool(pcm) and rig.state.ptt))
+        try:
+            await o._refresh_hw_for_control()
+            await o._do_tx_message({"message": "CQ DK9XR JN58", "kind": "cq"})
+            assert ptt_during_audio == [True]
+            assert not await client.get_ptt()
+        finally:
+            await client.close()

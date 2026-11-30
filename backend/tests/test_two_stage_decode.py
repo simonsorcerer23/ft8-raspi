@@ -192,11 +192,10 @@ async def test_late_direct_call_arms_a_reply_but_does_not_key_mid_slot() -> None
     """Jemand ruft uns, nur Stufe 2 hat es gesehen: State-Machine geht in
     QSO_RESPOND, aber der Burst wird nicht mitten im Slot getastet (B4) —
     er kommt beim naechsten CQ/Repeat des Partners an der Grenze."""
-    from ft8_appliance.statemachine.guards import HardwareState
     from ft8_appliance.statemachine.states import State
 
     o = _orch()
-    o._hardware_state = HardwareState()  # bis zum ersten Slot steht der Orchestrator auf "rot"
+    await o._refresh_hw_for_control()
     o.state_machine.set_auto_answer(True)
     o._slot_phase_s = lambda: 6.0  # type: ignore[method-assign]
     o.playback = SimpleNamespace(play=lambda pcm: None)

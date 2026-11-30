@@ -83,6 +83,7 @@ _DE: dict[str, str] = {
     # --- other lock reasons (orchestrator) ---
     "lock.ptt_stuck": "PTT-stuck recovery",
     "lock.tx_locked_prefix": "TX gesperrt: {reason}",
+    "lock.tx_busy": "Eigene Aussendung läuft noch.",
     # --- conversation / state hints (web/routes/status.py) ---
     "hint.cq_calling": "sendet weiter CQ {call} bis jemand antwortet",
     "hint.qso_respond": "erwartet Signal-Report von {call}",
@@ -356,6 +357,7 @@ _EN: dict[str, str] = {
     ),
     "lock.ptt_stuck": "PTT-stuck recovery",
     "lock.tx_locked_prefix": "TX locked: {reason}",
+    "lock.tx_busy": "A transmission is still in progress.",
     "hint.cq_calling": "keeps calling CQ {call} until someone answers",
     "hint.qso_respond": "awaiting signal report from {call}",
     "hint.qso_report": "awaiting RR73 from {call}",

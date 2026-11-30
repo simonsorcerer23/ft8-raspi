@@ -58,10 +58,11 @@ class _SM:
         self.state = State.IDLE
 
 
-def _o(zustand, hw):
+def _o(zustand, hw, *, swr_cut=False):
     class _O:
         state_machine = _SM(zustand)
         _hardware_state = hw
+        _swr_cut_gesperrt = swr_cut
         _loese_startsperre = orch_mod.Orchestrator._loese_startsperre
     return _O()
 
@@ -104,5 +105,15 @@ def test_nur_einmal_je_start():
 def test_haengt_an_der_ersten_echten_messung():
     """Nicht am Start selbst — vorher gibt es ja nichts zu pruefen."""
     q = inspect.getsource(orch_mod.Orchestrator._refresh_hardware_state)
-    vor_zuweisung = q.split("self._hardware_state = HardwareState", 1)[0]
+    vor_zuweisung = q.split("self._hardware_state = self._hardware_snapshot(", 1)[0]
     assert "_loese_startsperre" not in vor_zuweisung
+
+
+
+def test_erste_messung_quittiert_keinen_swr_live_cut():
+    o = _o(State.TX_LOCKED, _gut(), swr_cut=True)
+
+    o._loese_startsperre()
+
+    assert o.state_machine.entsperrt is False
+    assert o.state_machine.state is State.TX_LOCKED

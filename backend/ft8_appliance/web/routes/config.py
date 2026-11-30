@@ -73,6 +73,7 @@ def _redact_secrets(cfg: AppConfig) -> AppConfig:
     c.api_token = None
     c.api_read_token = None
     c.ntfy_action_token = None
+    c.zentrale.token = None
     return c
 
 
@@ -164,6 +165,13 @@ def preserve_secrets(raw: dict, current: AppConfig) -> dict:
         net = raw.setdefault("network", {})
         if not net.get("wifi_priority"):
             net["wifi_priority"] = cur_net["wifi_priority"]
+        elif isinstance(net["wifi_priority"], list):
+            bestehend = {profil.ssid: profil.psk for profil in current.network.wifi_priority}
+            for profil in net["wifi_priority"]:
+                if isinstance(profil, dict) and isinstance(profil.get("ssid"), str):
+                    psk = bestehend.get(profil["ssid"])
+                    if not profil.get("psk") and psk:
+                        profil["psk"] = psk
     # ap_fallback.psk wird im GET maskiert ("") — leeres PSK aus dem Post
     # aus der laufenden Config wiederherstellen statt es zu plaetten.
     cur_ap = cur_net.get("ap_fallback") or {}
@@ -189,6 +197,15 @@ def preserve_secrets(raw: dict, current: AppConfig) -> dict:
     for k in ("api_token", "api_read_token", "ntfy_action_token"):
         if not raw.get(k) and cur.get(k):
             raw[k] = cur[k]
+
+    zentrale = raw.get("zentrale")
+    if isinstance(zentrale, dict):
+        # Ein maskiertes Token gehoert weiter zur bisherigen Annahme.
+        if zentrale.get("url", current.zentrale.url) == current.zentrale.url:
+            _fill_missing_secrets(zentrale, cur["zentrale"], ["token"])
+        else:
+            # Der spaetere Merge soll das vorige Token nicht an eine neue URL geben.
+            zentrale.setdefault("token", None)
 
     return raw
 

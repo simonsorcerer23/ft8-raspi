@@ -518,14 +518,14 @@ static void _gfsk_pulse(int n_spsym, float bt, float* pulse) {
 /* Synthesise one FT8 waveform of FT8_TX_SAMPLES into *signal* (float-32).
  * Reference: vendor/ft8_lib/demo/gen_ft8.c::synth_gfsk
  */
-static void _synth_gfsk(const uint8_t* tones, float f0, float* signal) {
+static int _synth_gfsk(const uint8_t* tones, float f0, float* signal) {
     int n_spsym = FT8_SAMPLES_PER_SYM;
     int n_wave  = FT8_NUM_SYMBOLS * n_spsym;
     int n_total = n_wave + 2 * n_spsym;
 
     float dphi_peak = 2.0f * (float)M_PI / n_spsym;
     float* dphi = (float*)calloc((size_t)n_total, sizeof(float));
-    if (dphi == NULL) return;
+    if (dphi == NULL) return -1;
     for (int i = 0; i < n_total; ++i) {
         dphi[i] = 2.0f * (float)M_PI * f0 / 12000.0f;
     }
@@ -562,6 +562,7 @@ static void _synth_gfsk(const uint8_t* tones, float f0, float* signal) {
     }
 
     free(dphi);
+    return 0;
 }
 
 
@@ -1934,20 +1935,20 @@ int ft4_shim_decode_slot(
 /* FT4 GFSK synth — same shape as FT8 but with 4-FSK alphabet (values
  * 0..3 instead of 0..7), 105 symbols, 576 samples/symbol and tone
  * spacing of 1/0.048 Hz ≈ 20.833 Hz. */
-static void _ft4_synth_gfsk(const uint8_t* tones, float f0, float* signal) {
+static int _ft4_synth_gfsk(const uint8_t* tones, float f0, float* signal) {
     int n_spsym = FT4_SAMPLES_PER_SYM_C;
     int n_wave  = FT4_NUM_SYMBOLS_C * n_spsym;
     int n_total = n_wave + 2 * n_spsym;
 
     float dphi_peak = 2.0f * (float)M_PI * FT4_TONE_SPACING_HZ / FT8_SAMPLE_RATE_HZ;
     float* dphi = (float*)calloc((size_t)n_total, sizeof(float));
-    if (dphi == NULL) return;
+    if (dphi == NULL) return -1;
     for (int i = 0; i < n_total; ++i) {
         dphi[i] = 2.0f * (float)M_PI * f0 / FT8_SAMPLE_RATE_HZ;
     }
 
     float* pulse = (float*)malloc(sizeof(float) * 3 * n_spsym);
-    if (pulse == NULL) { free(dphi); return; }
+    if (pulse == NULL) { free(dphi); return -1; }
     _gfsk_pulse(n_spsym, FT4_SYMBOL_BT, pulse);
 
     for (int i = 0; i < FT4_NUM_SYMBOLS_C; ++i) {
@@ -1979,6 +1980,7 @@ static void _ft4_synth_gfsk(const uint8_t* tones, float f0, float* signal) {
 
     free(pulse);
     free(dphi);
+    return 0;
 }
 
 
@@ -1995,8 +1997,7 @@ int ft4_shim_synth_message(
     if (!(audio_freq_hz > 0.0f) || audio_freq_hz > 6000.0f) {
         return -1;
     }
-    if (!(amplitude == amplitude)) return -1;
-    if (amplitude <= 0.0f) amplitude = 0.9f;
+    if (!isfinite(amplitude) || amplitude <= 0.0f) return -1;
     if (amplitude > 1.0f)  amplitude = 1.0f;
 
     ftx_message_t msg;
@@ -2010,7 +2011,10 @@ int ft4_shim_synth_message(
 
     float* signal = (float*)malloc(sizeof(float) * FT4_TX_SAMPLES);
     if (signal == NULL) return -1;
-    _ft4_synth_gfsk(tones, audio_freq_hz, signal);
+    if (_ft4_synth_gfsk(tones, audio_freq_hz, signal) != 0) {
+        free(signal);
+        return -1;
+    }
 
     for (int i = 0; i < FT4_TX_SAMPLES; ++i) {
         float s = signal[i] * amplitude * 32767.0f;
@@ -2040,10 +2044,7 @@ int ft8_shim_synth_message(
     if (!(audio_freq_hz > 0.0f) || audio_freq_hz > 6000.0f) {
         return -1;
     }
-    if (!(amplitude == amplitude)) {  /* NaN check */
-        return -1;
-    }
-    if (amplitude <= 0.0f) amplitude = 0.9f;
+    if (!isfinite(amplitude) || amplitude <= 0.0f) return -1;
     if (amplitude > 1.0f)  amplitude = 1.0f;
 
     ftx_message_t msg;
@@ -2063,7 +2064,10 @@ int ft8_shim_synth_message(
 
     float* signal = (float*)malloc(sizeof(float) * FT8_TX_SAMPLES);
     if (signal == NULL) return -1;
-    _synth_gfsk(tones, audio_freq_hz, signal);
+    if (_synth_gfsk(tones, audio_freq_hz, signal) != 0) {
+        free(signal);
+        return -1;
+    }
 
     for (int i = 0; i < FT8_TX_SAMPLES; ++i) {
         float s = signal[i] * amplitude * 32767.0f;
