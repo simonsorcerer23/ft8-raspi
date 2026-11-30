@@ -53,6 +53,8 @@ BASIS = "https://www.eQSL.cc/qslcard/"
 # sind genau an der Grenze, zwoelf halten sie ein, ohne zu bummeln.
 MINDESTABSTAND_S = 12.0
 
+KARTEN_MEDIENTYPEN = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+
 _ERFOLG = "your adif log file has been built"
 
 
@@ -108,7 +110,7 @@ def lies_adif(adif: str) -> list[Karteneintrag]:
     Saetze ohne Rufzeichen, Datum oder Zeit werden uebersprungen: ohne
     diese drei laesst sich das Bild spaeter nicht anfordern.
     """
-    koerper = adif.split("<eoh>", 1)[-1] if "<eoh>" in adif.lower() else adif
+    koerper = re.split(r"<eoh>", adif, maxsplit=1, flags=re.I)[-1]
     aus: list[Karteneintrag] = []
     for satz in re.split(r"<eor>", koerper, flags=re.I):
         if not satz.strip():
@@ -215,8 +217,8 @@ async def hole_karte(
                 raise EqslInboxError("kein Bild in der Antwort", hart=True)
             bild = await client.get(httpx.URL(BASIS).join(m.group(1)))
             bild.raise_for_status()
-            typ = (bild.headers.get("content-type") or "image/jpeg").split(";")[0]
-            if not typ.startswith("image/"):
+            typ = (bild.headers.get("content-type") or "image/jpeg").split(";", 1)[0].strip().lower()
+            if typ not in KARTEN_MEDIENTYPEN:
                 raise EqslInboxError(f"unerwarteter Typ {typ}", hart=True)
             return bild.content, typ
     except httpx.HTTPError as exc:

@@ -104,14 +104,21 @@ def _fremde_herkunft(request: Request) -> bool:
     selbst (Origin, Sec-Fetch-Site); curl und das Self-Update senden keines
     von beiden und bleiben unberuehrt.
     """
-    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+    host = request.headers.get("host", "")
+    try:
+        ziel = urlsplit(f"//{host}")
+        if ziel.netloc != host or ziel.username is not None or ziel.hostname not in _LOCALHOSTS:
+            return True
+        ziel.port  # Malformed ports also disqualify the Host.
+        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return True
+        origin = request.headers.get("origin")
+        if origin is None:
+            return False
+        herkunft = urlsplit(origin)
+        return herkunft.scheme not in ("http", "https") or herkunft.netloc.lower() != host.lower()
+    except ValueError:
         return True
-    origin = request.headers.get("origin")
-    if not origin:
-        return False
-    if origin == "null":
-        return True
-    return urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower()
 
 
 def _eq(a: str | None, b: str | None) -> bool:

@@ -31,6 +31,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from datetime import UTC, datetime
@@ -174,7 +175,10 @@ class Zentrale:
                 warte = float(r.headers.get("Retry-After") or 60)
             except ValueError:
                 warte = 60.0
-            raise ZentraleFehler("Zentrale ausgelastet (429)", warte_s=warte)
+            if not math.isfinite(warte):
+                warte = 60.0
+            raise ZentraleFehler("Zentrale ausgelastet (429)",
+                                 warte_s=max(1.0, min(warte, PAUSE_MAX_S)))
         if r.status_code >= 400:
             raise ZentraleFehler(f"{methode} {pfad}: HTTP {r.status_code}", status=r.status_code)
         if r.status_code == 204 or not r.content:

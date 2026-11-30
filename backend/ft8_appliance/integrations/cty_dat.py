@@ -98,6 +98,9 @@ class CtyDat:
                 pat = pat.strip()
                 if not pat:
                     continue
+                exact = pat.startswith("=")
+                if exact:
+                    pat = pat[1:]
                 # Strip lat/long and qsl/qsl overrides — they appear in
                 # parens or brackets. We only need the prefix letters.
                 core = ""
@@ -108,7 +111,7 @@ class CtyDat:
                         break
                 if not core:
                     continue
-                if pat.startswith("="):
+                if exact:
                     self._exact[core] = entity
                 else:
                     self._prefixes[core] = entity

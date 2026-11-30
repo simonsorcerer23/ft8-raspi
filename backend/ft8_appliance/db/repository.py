@@ -183,6 +183,24 @@ async def insert_qso(session: AsyncSession, **fields: object) -> Qso:
     return row
 
 
+
+async def replay_spilled_qso(session: AsyncSession, **fields: object) -> bool:
+    """Ein bereits vor dem Absturz committetes QSO beim Nachtrag erkennen."""
+    identitaet = (
+        Qso.call == fields["call"],
+        Qso.band == fields["band"],
+        Qso.qso_start == fields["qso_start"],
+        Qso.qso_end == fields["qso_end"],
+        Qso.mode == fields.get("mode", "FT8"),
+        Qso.user_callsign == fields.get("user_callsign"),
+        Qso.station_callsign == fields.get("station_callsign"),
+    )
+    if await session.scalar(select(Qso.id).where(*identitaet).limit(1)) is not None:
+        return False
+    await insert_qso(session, **fields)
+    return True
+
+
 async def latest_decodes(session: AsyncSession, limit: int = 50) -> list[Decode]:
     stmt = select(Decode).order_by(desc(Decode.ts)).limit(limit)
     return list((await session.execute(stmt)).scalars())

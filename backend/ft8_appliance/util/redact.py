@@ -38,10 +38,19 @@ _SECRET_RE = re.compile(
 )
 
 
+# Einzelbuchstaben und "id" sind nur auf diesen API-URLs Zugangsdaten.
+_HAMQTH_URL_RE = re.compile(r"https?://(?:www[.])?hamqth[.]com/xml[.]php\?[^\s'\"<>]+", re.I)
+_QRZ_URL_RE = re.compile(r"https?://xmldata[.]qrz[.]com/[^\s'\"<>?]*\?[^\s'\"<>]+", re.I)
+_HAMQTH_PARAM_RE = re.compile(r"([?&](?:p|id)=)[^&]+", re.I)
+_QRZ_PARAM_RE = re.compile(r"([?&]s=)[^&]+", re.I)
+
+
 def redact_secrets(text: str) -> str:
     """Werte bekannter Secret-Query-Parameter durch ``***`` ersetzen.
 
     Der Parametername bleibt stehen — fuer die Fehlersuche ist relevant,
     *dass* ein Key mitgeschickt wurde, nicht welcher.
     """
+    text = _HAMQTH_URL_RE.sub(lambda m: _HAMQTH_PARAM_RE.sub(r"\1***", m[0]), text)
+    text = _QRZ_URL_RE.sub(lambda m: _QRZ_PARAM_RE.sub(r"\1***", m[0]), text)
     return _SECRET_RE.sub(r"\1=***", text)

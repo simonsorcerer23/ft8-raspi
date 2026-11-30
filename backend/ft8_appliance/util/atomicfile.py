@@ -30,7 +30,7 @@ async def async_atomic_write_with_backup(path: Path, text: str, *, mode: int = 0
         atomic_write_with_backup(path, text, mode=mode)
 
 
-def atomic_write_with_backup(path: Path, text: str, *, mode: int = 0o600) -> None:
+def atomic_write_with_backup(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:
     """Write *text* to *path* atomically, keeping a ``.bak`` of the prior
     content, with fsync durability and restrictive permissions.
 
@@ -55,11 +55,10 @@ def atomic_write_with_backup(path: Path, text: str, *, mode: int = 0o600) -> Non
     tmp = path.with_suffix(path.suffix + ".tmp")
     # write + fsync the tmp file so its contents are durable before rename
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        os.write(fd, text.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb") as file:
+        file.write(text.encode("utf-8") if isinstance(text, str) else text)
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(tmp, path)  # atomic on POSIX
     # fsync the directory so the rename itself survives a power loss
     try:

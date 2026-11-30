@@ -104,6 +104,18 @@ def test_cty_dat_lookup_us_call() -> None:
     assert r.entity.continent == "NA"
 
 
+def test_cty_dat_exact_call_overrides_prefix_only_for_that_call() -> None:
+    cty = CtyDat.from_string(
+        CTY_DAT_FIXTURE + "Hawaii:31:61:OC:21:157:10:KH6: KH6,=W1AW(31)[61];"
+    )
+    exact = cty.lookup("w1aw")
+    assert exact is not None and exact.exact_match
+    assert exact.entity.primary_prefix == "KH6"
+    prefix = cty.lookup("W1AWX")
+    assert prefix is not None and not prefix.exact_match
+    assert prefix.entity.primary_prefix == "K"
+
+
 def test_cty_dat_lookup_unknown() -> None:
     cty = CtyDat.from_string(CTY_DAT_FIXTURE)
     assert cty.lookup("ZZZZZ") is None

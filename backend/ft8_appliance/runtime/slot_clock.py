@@ -40,7 +40,7 @@ class SlotTick:
     @property
     def slot_of_minute(self) -> int:
         """0..(60/slot_seconds-1) — for FT8 (15s) that's 4 slots, for FT4 (7.5s) 8 slots."""
-        return int((self.posix % 60) // self.slot_seconds)
+        return round((self.posix % 60) / self.slot_seconds) % round(60 / self.slot_seconds)
 
     @property
     def is_even(self) -> bool:

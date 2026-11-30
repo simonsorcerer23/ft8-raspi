@@ -103,6 +103,8 @@ def test_auto_cq_after_grace_when_guards_are_green() -> None:
     sm = _sm(auto_cq=True)
     sm._exit_grace(_ok())
     assert sm.state is State.CQ_CALLING
+    assert "TX_MESSAGE" not in _kinds(sm)
+    sm.on_slot_tick(_ok())
     assert "TX_MESSAGE" in _kinds(sm)
 
 

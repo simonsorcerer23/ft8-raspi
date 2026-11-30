@@ -21,6 +21,7 @@ from sqlalchemy import case, func, literal_column, select
 
 from ...db import session_scope
 from ...db.models import QslKarte
+from ...integrations.eqsl_inbox import KARTEN_MEDIENTYPEN
 from ...runtime import Orchestrator
 from ..deps import get_orchestrator
 
@@ -179,13 +180,17 @@ async def bild(
         # und der Fehler waere ein Dateizugriff ausserhalb des Ordners.
         if not pfad.is_relative_to(wurzel) or not pfad.is_file():
             raise HTTPException(status_code=404, detail="Datei fehlt")
+        typ = k.medientyp or "image/jpeg"
+        if typ not in KARTEN_MEDIENTYPEN:
+            raise HTTPException(status_code=404, detail="Bildformat nicht unterstuetzt")
         return Response(
             content=pfad.read_bytes(),
-            media_type=k.medientyp or "image/jpeg",
+            media_type=typ,
             headers={
                 # Die Bilder aendern sich nie — einmal geholt, bleibt es
                 # dieselbe Karte. Ein Tag Cache spart beim Blaettern.
                 "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": f'inline; filename="{k.schluessel}.jpg"',
             },
         )

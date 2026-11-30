@@ -72,6 +72,7 @@ class StatusResponse(BaseModel):
     tx_callsign: str | None = None  # v0.29.2 effektiver On-Air-Call (Prefix+Suffix)
     state: str
     last_lock_reason: str | None = None
+    last_lock_code: str | None = None
     cq_count: int = 0
     current_qso_call: str | None = None
     # Flag-Emoji des current_qso_call (Sebastian v0.3.0). Leer wenn kein
@@ -161,6 +162,7 @@ async def get_status(
         tx_callsign=getattr(s, "tx_callsign", None) or s.callsign,
         state=s.state,
         last_lock_reason=lock_reason,
+        last_lock_code=lock_code,
         cq_count=s.cq_count,
         current_qso_call=s.current_qso_call,
         current_qso_flag=current_qso_flag,
@@ -421,7 +423,7 @@ async def conversation(
         partner_snr_received=qso.our_snr_received if qso else None,
         our_snr_sent=qso.their_snr if qso else None,
         started_at=iso_utc(qso.started) if qso else None,
-        entries=entries[-20:],  # last 20 entries
+        entries=entries[:20],
         next_action_hint=hint,
         partner_flag=partner_flag,
     )

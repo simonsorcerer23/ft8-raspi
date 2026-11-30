@@ -284,6 +284,15 @@ async def test_bulk_upload_empty_list_is_noop(monkeypatch):
     assert seen["called"] is False
 
 
+async def test_bulk_upload_rejects_maintenance_page_with_http_200(monkeypatch):
+    def handler(_req):
+        return httpx.Response(200, text="<title>Club Log under maintenance</title>")
+
+    _patch_httpx(monkeypatch, handler)
+    with pytest.raises(ClubLogError, match="under maintenance"):
+        await bulk_upload("me@example.com", "pw", "key", "DO3XR", [_make_qso()])
+
+
 async def test_bulk_upload_http_403_raises(monkeypatch):
     """403 = bad creds / api_key → ClubLogError mit HTTP-Hinweis."""
     def handler(req):

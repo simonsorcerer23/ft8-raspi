@@ -130,7 +130,7 @@ def _client(callsign: str = "DK9XR"):
     orch.config = _Config()
     app = create_app()
     app.state.orchestrator = orch
-    return TestClient(app, client=("127.0.0.1", 50000))
+    return TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost")
 
 
 def _seed_zwei_operatoren() -> None:
@@ -243,7 +243,7 @@ def _operator_client():
     orch = _Orch()
     app = create_app()
     app.state.orchestrator = orch
-    return TestClient(app, client=("127.0.0.1", 50000)), orch
+    return TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost"), orch
 
 
 def test_f9_eqsl_qth_nickname_wird_ausgeliefert_und_laesst_sich_leeren() -> None:

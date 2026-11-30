@@ -20,7 +20,9 @@ Plus separater API-Key (40-char hex) via clublog.org/requestapikey.php.
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import urlencode
@@ -237,10 +239,19 @@ async def bulk_upload(
         raise ClubLogError(
             f"ClubLog bulk HTTP {r.status_code}: {r.text[:300]}"
         )
-    # 200 OK heisst: Upload akzeptiert (Verarbeitung passiert async bei
-    # ClubLog, kann 5-60 s dauern). Body ist normal HTML/Plain mit
-    # Erfolgs-Nachricht — wir parsen das nicht detailliert, vertrauen
-    # auf den 200-Status.
+    # Club Log dokumentiert HTTP 200 und eine spaetere Verarbeitung.
+    # Fehler- und Wartungsseiten koennen ebenfalls 200 liefern.
+    meldung = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", r.text)).split())
+    text = meldung.lower()
+    if text.startswith(("error", "failed", "dupe", "duplicate")) or any(
+        marker in text for marker in (
+            "under maintenance", "scheduled maintenance", "maintenance mode",
+            "service unavailable", "bad gateway", "authentication failed",
+            "invalid api key", "invalid password", "could not reach",
+            "upload failed", "upload rejected", "internal server error",
+        )
+    ):
+        raise ClubLogError(f"ClubLog bulk rejected: {meldung[:200]}")
     log.info("ClubLog bulk upload accepted: %d QSOs", len(qsos))
 
 

@@ -268,3 +268,27 @@ async def test_qrz_drain_caps_attempts_per_sweep(
     await one_sweep(Orchestrator._qrz_logbook_drain_loop(_stub(ops)))
 
     assert len(uploaded) == 20
+
+
+@pytest.mark.asyncio
+async def test_qrz_keeps_first_success_after_cancellation(tmp_path, monkeypatch) -> None:
+    from ft8_appliance.integrations import qrz_logbook
+
+    init_engine(tmp_path / "qso.sqlite")
+    await create_all(default_user_callsign="DO3XR")
+    await _seed([{"call": call, "user_callsign": "DO3XR"} for call in ("K1FIRST", "K1NEXT")])
+
+    async def upload(_key, _my_call, qso):
+        if qso.call == "K1NEXT":
+            raise asyncio.CancelledError
+        return SimpleNamespace(logbook_id="first")
+
+    monkeypatch.setattr(qrz_logbook, "upload_qso", upload)
+    ops = [_operator("DO3XR", qrz_key="test-key")]
+    with pytest.raises(asyncio.CancelledError):
+        await Orchestrator._qrz_logbook_drain_loop(_stub(ops))
+
+    async with session_scope() as s:
+        first, next_qso = (await s.execute(select(Qso).order_by(Qso.id))).scalars()
+        assert first.qrz_uploaded and first.qrz_logbook_id == "first"
+        assert not next_qso.qrz_uploaded and next_qso.qrz_upload_attempts == 0

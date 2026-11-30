@@ -219,7 +219,10 @@ async def upload_qso(api_key: str, my_call: str, qso: Qso, *, timeout: float = 1
         )
     r.raise_for_status()
     # Response shape: "RESULT=OK&COUNT=1&LOGID=12345" (or RESULT=FAIL&REASON=...)
-    fields = dict(part.split("=", 1) for part in r.text.split("&") if "=" in part)
+    fields = {
+        k: unquote_plus(v)
+        for k, v in (part.split("=", 1) for part in r.text.split("&") if "=" in part)
+    }
     if fields.get("RESULT") != "OK":
         raise QrzLogbookError(
             fields.get("REASON") or fields.get("STATUS") or "QRZ rejected upload"

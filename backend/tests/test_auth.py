@@ -41,6 +41,17 @@ def test_master_token_header_passes(client_authed: TestClient) -> None:
     assert r.status_code != 401
 
 
+def test_loopback_bypass_requires_a_loopback_host(client_authed: TestClient) -> None:
+    loopback = ("127.0.0.1", 54321)
+    lokaler_host = TestClient(client_authed.app, base_url="http://localhost:8000", client=loopback)
+    anderer_host = TestClient(client_authed.app, base_url="http://station.example", client=loopback)
+    assert lokaler_host.get("/api/status").status_code == 200
+    assert anderer_host.get("/api/status").status_code == 401
+    assert anderer_host.get(
+        "/api/status", headers={"Authorization": f"Bearer {MASTER}"}
+    ).status_code == 200
+
+
 def test_master_token_query_passes(client_authed: TestClient) -> None:
     # ?token= fuer SSE (EventSource kann keine Header setzen)
     r = client_authed.get(f"/api/status?token={MASTER}")

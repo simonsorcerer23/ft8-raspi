@@ -234,10 +234,10 @@ _DE: dict[str, str] = {
     "push.qso_complete_prefix": "📡 QSO complete: ",
     "push.mf_suffix": " ⚓ Marinefunker MF #{nr}",
     "push.upload_giveup_msg": (
-        "{service}-Upload fuer QSO {call} nach {attempts} Versuchen aufgegeben. "
+        "{service}-Upload fuer QSO {call} nach {attempts} Versuchen weiterhin ohne Bestätigung. "
         "QSO bleibt lokal im Log + ADIF — bei Bedarf manuell hochladen."
     ),
-    "push.upload_giveup_title": "⚠️ Upload aufgegeben",
+    "push.upload_giveup_title": "⚠️ Upload ohne Bestätigung",
     "push.config_persist_title": "⚠️ Konfiguration nicht gespeichert",
     "push.config_persist_msg": (
         "Die Konfiguration liess sich nicht auf die Platte schreiben ({grund}). "
@@ -284,7 +284,7 @@ _DE: dict[str, str] = {
         "waren keine Duplikate: {meldungen}"
     ),
     "push.upload_giveup_many_msg": (
-        "{service}-Upload fuer {n} QSOs nach {attempts} Versuchen aufgegeben: "
+        "{service}-Upload fuer {n} QSOs nach {attempts} Versuchen weiterhin ohne Bestätigung: "
         "{calls}. QSOs bleiben lokal im Log + ADIF — bei Bedarf manuell hochladen."
     ),
     "push.bg_task_died_msg": (
@@ -507,10 +507,10 @@ _EN: dict[str, str] = {
     "push.qso_complete_prefix": "📡 QSO complete: ",
     "push.mf_suffix": " ⚓ Maritime op MF #{nr}",
     "push.upload_giveup_msg": (
-        "{service} upload for QSO {call} given up after {attempts} attempts. "
+        "{service} upload for QSO {call} still unconfirmed after {attempts} attempts. "
         "QSO stays local in the log + ADIF — upload manually if needed."
     ),
-    "push.upload_giveup_title": "⚠️ Upload given up",
+    "push.upload_giveup_title": "⚠️ Upload unconfirmed",
     "push.config_persist_title": "⚠️ Configuration not saved",
     "push.config_persist_msg": (
         "The configuration could not be written to disk ({grund}). "
@@ -557,7 +557,7 @@ _EN: dict[str, str] = {
         "duplicates: {meldungen}"
     ),
     "push.upload_giveup_many_msg": (
-        "{service} upload for {n} QSOs given up after {attempts} attempts: "
+        "{service} upload for {n} QSOs still unconfirmed after {attempts} attempts: "
         "{calls}. QSOs stay local in the log + ADIF — upload manually if needed."
     ),
     "push.bg_task_died_msg": (

@@ -78,12 +78,12 @@ async def test_ingest_sets_and_clears_the_late_flag() -> None:
     seen = []
     orig = o._drain_actions
 
-    async def spy():
-        seen.append(o._in_late_ingest)
-        await orig()
+    async def spy(**kwargs):
+        seen.append(kwargs.get("spaete_grenze"))
+        await orig(**kwargs)
 
     o._drain_actions = spy                     # type: ignore[method-assign]
     posix = 1_700_000_015.0
     await o._ingest_late_decodes([_msg("CQ W1AW FN31", "W1AW", None)],
                                  SlotTick(index=3, posix=posix, utc_start=_dt.datetime.fromtimestamp(posix, tz=_dt.UTC)))
-    assert seen == [True] and o._in_late_ingest is False
+    assert seen == [posix] and o._in_late_ingest is False

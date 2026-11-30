@@ -143,7 +143,7 @@ def preserve_secrets(raw: dict, current: AppConfig) -> dict:
     active = current.active_callsign or (ops[0].callsign if ops else None)
     for op in ops:
         if op.callsign == active:
-            if posted_op.get("default_locator") is not None:
+            if "default_locator" in posted_op:
                 op.default_locator = posted_op["default_locator"]
             if posted_op.get("default_power_w") is not None:
                 op.default_power_w = posted_op["default_power_w"]

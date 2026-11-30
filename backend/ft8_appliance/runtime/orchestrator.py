@@ -35,6 +35,7 @@ import sdnotify
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -336,6 +337,8 @@ class IntegrationContainer:
     dx_cluster: DxClusterClient | None = None
 
 log = logging.getLogger(__name__)
+# (regulaerer Slot, Grenze der spaeten Decode-Charge), pro Aufrufer.
+_TX_URSPRUNG: ContextVar[tuple[bool, float | None] | None] = ContextVar("tx_ursprung", default=None)
 
 # Programmierfehler, die in einem Background-Loop NICHT still sterben duerfen
 # (genau die ntfy.push / DxSpot.band / mf_lookup.all_members-Klasse: Methode/
@@ -856,6 +859,7 @@ class Orchestrator:
     # die bereits aus der Warteschlange geholt wurden.
     _stop_nr: int = field(default=0, init=False)
     _tx_freigabe_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _qso_spill_drain_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _rig_poll_ausgefallen: bool = field(default=False, init=False)
     _gestartet_mono: float = field(default_factory=time.monotonic, init=False)
     _rig_weg_seit: float = field(default=0.0, init=False)
@@ -1346,26 +1350,9 @@ class Orchestrator:
         self._spawn(self._continent_prior_loop(), name="continent-prior")
         self._starte_zentrale_falls_konfiguriert()
         self._spawn(self._dx_cluster_hint_loop(), name="dx-cluster-hint")
-        if (
-            self.db_enabled
-            and self.config.integrations.qrz.logbook_auto_upload
-            and self.config.integrations.qrz.logbook_api_key
-        ):
-            self._spawn(self._qrz_logbook_drain_loop(), name="qrz-logbook-drain")
-        if (
-            self.config.integrations.qrz.logbook_api_key
-        ):
+        self._starte_logbuch_uploads_falls_noetig()
+        if self.config.integrations.qrz.logbook_api_key:
             self._spawn(self._qrz_logbook_sync_loop(), name="qrz-logbook-sync")
-        # v0.21.0 — ClubLog Real-Time-Upload. Pro Operator eigene Creds
-        # (analog QRZ pro-Operator). Loop laeuft wenn der ACTIVE Operator
-        # ClubLog-Credentials hat.
-        if (
-            self.db_enabled
-            and self.config.operator.clublog_email
-            and self.config.operator.clublog_app_password
-            and self.config.operator.clublog_api_key
-        ):
-            self._spawn(self._clublog_drain_loop(), name="clublog-drain")
         self.starte_eqsl_loop_falls_noetig("Start")
         self.starte_lotw_loop_falls_noetig("Start")
         self.starte_qsl_inbox_loop_falls_noetig("Start")
@@ -2053,6 +2040,7 @@ class Orchestrator:
         except ValueError:
             return  # operators leer (Wizard-Mode)
         self._init_integrations()
+        self._starte_logbuch_uploads_falls_noetig()
         # Neue eQSL-Zugangsdaten sollen sofort greifen, nicht erst nach
         # einem Neustart — hierher kommt der PATCH-Weg.
         self.starte_eqsl_loop_falls_noetig("Operator-Zugangsdaten geaendert")
@@ -2603,6 +2591,8 @@ class Orchestrator:
         Exception hier landete im Loop-Exception-Handler und waere wieder
         genau das stille Verschlucken, das wir abstellen wollen.
         """
+        with contextlib.suppress(ValueError):
+            self._bg_tasks.remove(task)
         if task.cancelled():
             return  # regulaerer Shutdown ueber stop()
         try:
@@ -2648,12 +2638,18 @@ class Orchestrator:
             pass
 
     async def stop(self) -> None:
-        for t in self._bg_tasks:
-            t.cancel()
-        for t in self._bg_tasks:
+        self._stop_nr += 1
+        self._tx_aufgeschoben_nr += 1
+        if self._tx_burst_active:
+            await self._do_stop_tx({})
+        tasks = tuple(self._bg_tasks)
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await t
+                await task
         self._bg_tasks.clear()
+        self._tx_burst_active = False
         await self.rig.close()
         await self.gps.close()
 
@@ -4962,36 +4958,7 @@ class Orchestrator:
         self._last_rig_hamlib_id = new_hamlib_id
         # Online-integrations: tear down + rebuild
         self._init_integrations()
-        # QRZ-Logbook-Drain-Loop bei Bedarf nachzünden — der ursprüngliche
-        # Spawn passiert in start(), aber wenn der API-Key erst nach
-        # dem Boot per Config-Save reinkommt, würde der Loop sonst nie
-        # anlaufen. Wir prüfen ob er schon läuft, sonst starten wir ihn.
-        drain_running = any(
-            t.get_name() == "qrz-logbook-drain" and not t.done()
-            for t in self._bg_tasks
-        )
-        if (
-            self.db_enabled
-            and new_cfg.integrations.qrz.logbook_auto_upload
-            and new_cfg.integrations.qrz.logbook_api_key
-            and not drain_running
-        ):
-            log.info("config hot-reload: starting QRZ-logbook-drain loop")
-            self._spawn(self._qrz_logbook_drain_loop(), name="qrz-logbook-drain")
-        # v0.21.0 — ClubLog-Drain analog hot-startbar
-        clublog_running = any(
-            t.get_name() == "clublog-drain" and not t.done()
-            for t in self._bg_tasks
-        )
-        if (
-            self.db_enabled
-            and new_cfg.operator.clublog_email
-            and new_cfg.operator.clublog_app_password
-            and new_cfg.operator.clublog_api_key
-            and not clublog_running
-        ):
-            log.info("config hot-reload: starting ClubLog-drain loop")
-            self._spawn(self._clublog_drain_loop(), name="clublog-drain")
+        self._starte_logbuch_uploads_falls_noetig()
         self.starte_eqsl_loop_falls_noetig("config hot-reload")
         self.starte_lotw_loop_falls_noetig("config hot-reload")
         self.starte_qsl_inbox_loop_falls_noetig("config hot-reload")
@@ -5501,7 +5468,7 @@ class Orchestrator:
         self.state_machine.on_slot_tick(self._hardware_state, tick)
 
         # 5. execute emitted actions
-        await self._drain_actions()
+        await self._drain_actions(slot_getrieben=True)
 
         try:
             await self._maybe_run_autopilot()
@@ -5658,13 +5625,7 @@ class Orchestrator:
         # on_decodes ersetzt last_decodes durch die Charge — fuer den
         # CQ-Frequenz-Picker soll der ganze Slot sichtbar bleiben.
         self.state_machine.last_decodes = list(self._last_decodes)
-        self._in_late_ingest = True
-        self._late_ingest_grenze = tick.posix
-        try:
-            await self._drain_actions()
-        finally:
-            self._in_late_ingest = False
-            self._late_ingest_grenze = None
+        await self._drain_actions(spaete_grenze=tick.posix)
         self._push_status()
 
     def _autopilot_allowed_modes(self) -> list[str]:
@@ -8174,6 +8135,26 @@ class Orchestrator:
             # Erfolgreicher Sync — 24 h warten bis zum nächsten
             await asyncio.sleep(86400.0)
 
+    def _starte_logbuch_uploads_falls_noetig(self) -> None:
+        """QRZ und Club Log laden die QSOs aller eingerichteten Profile."""
+        if not self.db_enabled or self.config.demo_mode:
+            return
+
+        laufend = {t.get_name() for t in self._bg_tasks if not t.done()}
+        qrz_eingerichtet = self.config.integrations.qrz.logbook_auto_upload and any(
+            op.qrz_logbook_api_key or any(op.qrz_logbooks.values())
+            for op in self.config.operators
+        )
+        if qrz_eingerichtet and "qrz-logbook-drain" not in laufend:
+            self._spawn(self._qrz_logbook_drain_loop(), name="qrz-logbook-drain")
+
+        clublog_eingerichtet = any(
+            op.clublog_email and op.clublog_app_password and op.clublog_api_key
+            for op in self.config.operators
+        )
+        if clublog_eingerichtet and "clublog-drain" not in laufend:
+            self._spawn(self._clublog_drain_loop(), name="clublog-drain")
+
     async def _qrz_logbook_drain_loop(self) -> None:
         """Drain unuploaded QSOs to QRZ Logbook in the background.
 
@@ -8187,6 +8168,7 @@ class Orchestrator:
             log.info("demo_mode — QRZ-Upload deaktiviert (kein echtes Logbuch anfassen)")
             return
         from datetime import UTC, datetime
+        from httpx import HTTPStatusError, TransportError
         from sqlalchemy import select
         from ..db import session_scope
         from ..db.models import Qso
@@ -8221,6 +8203,7 @@ class Orchestrator:
                             .order_by(Qso.qso_start.asc())
                         )).scalars()
                     )
+                    await s.commit()  # Close the read transaction before network I/O.
                     attempted = 0
                     ohne_qrz: dict[tuple[str, str], int] = {}
                     for qso in rows:
@@ -8270,11 +8253,7 @@ class Orchestrator:
                         qso.qrz_last_attempt_at = now
                         try:
                             result = await upload_qso(qso_key, owner.callsign, qso)
-                        except QrzLogbookError as exc:
-                            # v0.39.0 — nur bei KLAR hartem Reject aufgeben;
-                            # transiente/mehrdeutige Rejects erneut versuchen
-                            # (Ceiling als Backstop). Verhindert stillen
-                            # Upload-Verlust bei z.B. Rate-Limit.
+                        except (QrzLogbookError, HTTPStatusError) as exc:
                             if self._upload_reject_ist_dupe(str(exc)):
                                 log.info("QRZ: %s liegt dort bereits — erledigt",
                                          qso.call)
@@ -8282,26 +8261,24 @@ class Orchestrator:
                             elif self._upload_reject_ist_konto(str(exc)):
                                 qso.qrz_upload_attempts -= 1      # kein Versuch
                                 self._melde_konto_fehler("QRZ", owner.callsign, str(exc))
-                            elif self._upload_reject_is_hard(str(exc)):
-                                log.warning("QRZ hard-reject %s (%s) — won't retry",
-                                            qso.call, exc)
-                                qso.qrz_uploaded = True
-                            elif qso.qrz_upload_attempts >= self._UPLOAD_MAX_ATTEMPTS:
-                                log.error("QRZ: %s nach %d Versuchen aufgegeben (%s)",
+                            elif qso.qrz_upload_attempts == self._UPLOAD_MAX_ATTEMPTS:
+                                log.error("QRZ: %s bleibt nach %d Versuchen offen (%s)",
                                           qso.call, qso.qrz_upload_attempts, exc)
-                                qso.qrz_uploaded = True
                                 self._alert_upload_giveup("QRZ", qso.call)
                             else:
                                 log.info("QRZ deferred for %s: %s (Versuch %d)",
                                          qso.call, exc, qso.qrz_upload_attempts)
+                        except TransportError as exc:
+                            qso.qrz_upload_attempts -= 1
+                            log.info("QRZ network unavailable for %s: %s", qso.call, exc)
                         except Exception as exc:
-                            # Network / transient errors — leave for next round
                             log.info("QRZ upload deferred for %s: %s", qso.call, exc)
                         else:
                             qso.qrz_uploaded = True
                             qso.qrz_logbook_id = result.logbook_id
                             log.info("QRZ uploaded QSO %s (logid=%s)",
                                      qso.call, result.logbook_id)
+                        await s.commit()
                     for (op_call, on_air), anzahl in sorted(ohne_qrz.items()):
                         self._melde_ohne_einrichtung("QRZ", op_call, on_air, anzahl)
                 await self._note_drain_outcome("QRZ", None)
@@ -8368,6 +8345,7 @@ class Orchestrator:
                 .where(Qso.user_callsign == op.callsign)
                 .order_by(Qso.qso_start.asc())
             )).scalars())
+            await s.commit()
             nach_call: dict[str, list] = {}
             ohne_konto: dict[str, int] = {}
             for q in offen:
@@ -8387,6 +8365,7 @@ class Orchestrator:
                 self._melde_ohne_einrichtung("eQSL", op.callsign, on_air, anzahl)
             for on_air, faellig in sorted(nach_call.items()):
                 await self._eqsl_lade_charge(op, on_air, faellig, jetzt)
+                await s.commit()
 
     async def _eqsl_lade_charge(self, op, on_air: str, faellig: list, jetzt) -> None:
         """Eine Charge gleichen On-Air-Calls mit dem passenden Konto hochladen."""
@@ -8469,7 +8448,8 @@ class Orchestrator:
             return False
         if any(t.get_name() == "lotw-drain" and not t.done() for t in self._bg_tasks):
             return False
-        if not any(o.lotw_station_location for o in self.config.operators):
+        if not any(o.lotw_station_location or o.lotw_station_locations
+                   for o in self.config.operators):
             return False
         log.info("%s: LoTW-Drain-Loop wird gestartet", anlass)
         self._spawn(self._lotw_drain_loop(), name="lotw-drain")
@@ -8485,7 +8465,7 @@ class Orchestrator:
         while True:
             try:
                 for op in self.config.operators:
-                    if op.lotw_station_location:
+                    if op.lotw_station_location or op.lotw_station_locations:
                         await self._lotw_sweep_fuer_operator(op)
                 await self._note_drain_outcome("LoTW", None)
             except Exception as exc:
@@ -8506,6 +8486,7 @@ class Orchestrator:
                 .where(Qso.user_callsign == op.callsign)
                 .order_by(Qso.qso_start.asc())
             )).scalars())
+            await s.commit()
             # v0.161.0 — nach On-Air-Call gruppieren. Eine Station
             # Location traegt ein festes DXCC und einen festen Grid; ein
             # /MM-QSO damit zu signieren waere eine falsche Aussage
@@ -8538,6 +8519,7 @@ class Orchestrator:
                 if not ort:  # pragma: no cover — oben schon gefiltert
                     continue
                 await self._lotw_lade_charge(op, on_air, ort, charge, jetzt)
+                await s.commit()
 
     def _lotw_melde_fehlende_location(self, op, on_air: str, anzahl: int) -> None:
         """Die QSOs bleiben offen — kein Versuchszaehler, kein Aufgeben:
@@ -8784,6 +8766,7 @@ class Orchestrator:
                     .order_by(Qso.qso_start.asc())
                 )).scalars()
             )
+            await s.commit()
             nach_log: dict[str, list] = {}
             ohne_log: dict[str, int] = {}
             for qso in rows:
@@ -8804,14 +8787,16 @@ class Orchestrator:
                     break
                 await self._clublog_lade_log(
                     eligible, email, app_pw, api_key, my_call, log_call,
-                    bulk_threshold, now,
+                    bulk_threshold, now, commit=s.commit,
                 )
 
     async def _clublog_lade_log(
         self, eligible: list, email: str, app_pw: str, api_key: str,
         my_call: str, log_call: str, bulk_threshold: int, now,
+        *, commit: Callable[[], Awaitable[None]],
     ) -> None:
         """Offene QSOs EINES Club-Log-Logs hochladen (Bulk oder einzeln)."""
+        from httpx import TransportError
         from ..integrations.clublog import ClubLogError, bulk_upload
 
         if not eligible:
@@ -8826,17 +8811,7 @@ class Orchestrator:
                 await bulk_upload(email, app_pw, api_key, my_call, eligible,
                                   log_callsign=log_call)
             except ClubLogError as exc:
-                # v0.39.0 — nur bei KLAR hartem Reject die ganze
-                # Charge aufgeben; sonst erneut versuchen (Ceiling
-                # je QSO). Fixt "could not reach login server" →
-                # frueher faelschlich hart → ganze Charge verloren.
-                # v0.123.0 — ein Dupe gilt fuer EIN QSO, nie fuer die
-                # Charge. Frueher stand "duplicate" unter den harten
-                # Rejects: eine Charge, die an einem einzigen bereits
-                # vorhandenen QSO scheitert, waere komplett als
-                # hochgeladen verbucht worden — stiller Verlust aller
-                # uebrigen. Stattdessen einzeln nachfahren, dann zeigt
-                # sich der Schuldige von selbst.
+                # Ein Duplikat bestätigt nur ein einzelnes QSO.
                 if self._upload_reject_ist_dupe(str(exc)):
                     nachfahren = eligible[:self._BULK_DUPE_NACHFAHREN_MAX]
                     log.info(
@@ -8846,33 +8821,25 @@ class Orchestrator:
                     )
                     await self._clublog_einzelsweep(
                         nachfahren, email, app_pw, api_key, my_call, now,
-                        zaehle_versuch=False, log_call=log_call,
+                        zaehle_versuch=False, log_call=log_call, commit=commit,
                     )
                 elif self._upload_reject_ist_konto(str(exc)):
                     for qso in eligible:
                         qso.clublog_upload_attempts -= 1          # kein Versuch
                     self._melde_konto_fehler("ClubLog", my_call, str(exc))
-                elif self._upload_reject_is_hard(str(exc)):
-                    log.warning("ClubLog bulk hard-reject (%s) — alle %d won't-retry",
-                                exc, len(eligible))
-                    for qso in eligible:
-                        qso.clublog_uploaded = True
                 else:
-                    # Audit H3: im Bulk erreichen viele QSOs das Ceiling
-                    # im selben Sweep — EIN Push mit der Liste statt
-                    # einer pro QSO.
-                    given_up = []
-                    for qso in eligible:
-                        if qso.clublog_upload_attempts >= self._UPLOAD_MAX_ATTEMPTS:
-                            qso.clublog_uploaded = True
-                            given_up.append(qso.call)
-                    if given_up:
-                        log.error("ClubLog bulk: %d QSOs nach %d Versuchen aufgegeben: %s",
-                                  len(given_up), self._UPLOAD_MAX_ATTEMPTS,
-                                  ", ".join(given_up))
-                        self._alert_upload_giveup_many("ClubLog", given_up)
-                    log.info("ClubLog bulk deferred (%d QSOs): %s",
-                             len(eligible), exc)
+                    angewarnt = [qso.call for qso in eligible
+                                 if qso.clublog_upload_attempts == self._UPLOAD_MAX_ATTEMPTS]
+                    if angewarnt:
+                        log.error("ClubLog bulk: %d QSOs bleiben nach %d Versuchen offen: %s",
+                                  len(angewarnt), self._UPLOAD_MAX_ATTEMPTS,
+                                  ", ".join(angewarnt))
+                        self._alert_upload_giveup_many("ClubLog", angewarnt)
+                    log.info("ClubLog bulk deferred (%d QSOs): %s", len(eligible), exc)
+            except TransportError as exc:
+                for qso in eligible:
+                    qso.clublog_upload_attempts -= 1
+                log.info("ClubLog bulk network unavailable (%d QSOs): %s", len(eligible), exc)
             except Exception as exc:
                 log.info("ClubLog bulk upload deferred (%d QSOs): %s",
                          len(eligible), exc)
@@ -8881,6 +8848,7 @@ class Orchestrator:
                     qso.clublog_uploaded = True
                 log.info("ClubLog bulk: %d QSOs uploaded via putlogs.php",
                          len(eligible))
+            await commit()
         else:
             # Realtime-Pfad: <5 pending → einzelne QSOs durch
             # realtime.php (Michael's Use-Case: "real-time,
@@ -8888,7 +8856,7 @@ class Orchestrator:
             # max 4 req/10 min = sehr human.
             await self._clublog_einzelsweep(
                 eligible, email, app_pw, api_key, my_call, now,
-                zaehle_versuch=True, log_call=log_call,
+                zaehle_versuch=True, log_call=log_call, commit=commit,
             )
 
     _BULK_DUPE_NACHFAHREN_MAX: typing.ClassVar[int] = 10
@@ -8903,6 +8871,7 @@ class Orchestrator:
         now,
         *,
         zaehle_versuch: bool,
+        commit: Callable[[], Awaitable[None]],
         log_call: str | None = None,
     ) -> None:
         """Laedt QSOs einzeln durch realtime.php hoch.
@@ -8913,6 +8882,7 @@ class Orchestrator:
         Charge abzuschreiben. Im zweiten Fall ist der Versuchszaehler schon
         gestellt, deshalb ``zaehle_versuch=False``.
         """
+        from httpx import TransportError
         from ..integrations.clublog import ClubLogError, upload_qso
 
         for qso in qsos:
@@ -8931,25 +8901,26 @@ class Orchestrator:
                     if zaehle_versuch:
                         qso.clublog_upload_attempts -= 1          # kein Versuch
                     self._melde_konto_fehler("ClubLog", my_call, str(exc))
+                    await commit()
                     return
-                elif self._upload_reject_is_hard(str(exc)):
-                    log.warning("ClubLog hard-reject %s (%s) — won't retry",
-                                qso.call, exc)
-                    qso.clublog_uploaded = True
-                elif qso.clublog_upload_attempts >= self._UPLOAD_MAX_ATTEMPTS:
-                    log.error("ClubLog: %s nach %d Versuchen aufgegeben (%s)",
+                elif qso.clublog_upload_attempts == self._UPLOAD_MAX_ATTEMPTS:
+                    log.error("ClubLog: %s bleibt nach %d Versuchen offen (%s)",
                               qso.call, qso.clublog_upload_attempts, exc)
-                    qso.clublog_uploaded = True
                     self._alert_upload_giveup("ClubLog", qso.call)
                 else:
                     log.info("ClubLog deferred for %s: %s (Versuch %d)",
                              qso.call, exc, qso.clublog_upload_attempts)
+            except TransportError as exc:
+                if zaehle_versuch:
+                    qso.clublog_upload_attempts -= 1
+                log.info("ClubLog network unavailable for %s: %s", qso.call, exc)
             except Exception as exc:
                 log.info("ClubLog upload deferred for %s: %s",
                          qso.call, exc)
             else:
                 qso.clublog_uploaded = True
                 log.info("ClubLog uploaded QSO %s", qso.call)
+            await commit()
             # Throttle zwischen realtime-Requests im Sweep:
             # 2 s Abstand damit wir auch bei 4 QSOs nicht
             # innerhalb einer Sekunde 4 Requests schiessen.
@@ -11019,26 +10990,32 @@ class Orchestrator:
         return allowed
 
     # ------------------------------------------------------------------ action dispatch
-    async def _drain_actions(self) -> None:
-        stop_nr = self._stop_nr
-        for action in self.state_machine.drain_actions():
-            if action.kind == "TX_MESSAGE" and self._stop_nr != stop_nr:
-                # Die Aktionen laufen der Reihe nach, ein Burst dauert 12,6 s.
-                # Kommt in dieser Zeit ein Stop, gilt er auch fuer das, was
-                # noch in dieser Liste steht (etwa das CQ nach dem RR73).
-                # Geloggt wird trotzdem, nur gesendet nicht mehr.
-                log.info("TX %r entfaellt: Sendeauftrag waehrend der vorigen Aktion verworfen",
-                         action.payload.get("message", ""))
-                continue
-            self._action_log.append(LoggedAction(ts=datetime.now(UTC), action=action))
-            handler = self._action_handlers.get(action.kind)
-            if handler is None:
-                log.warning("no handler for action %s", action.kind)
-                continue
-            try:
-                await handler(action.payload)
-            except Exception as exc:
-                log.warning("action %s failed: %s", action.kind, exc)
+    async def _drain_actions(
+        self, *, slot_getrieben: bool = False, spaete_grenze: float | None = None,
+    ) -> None:
+        ursprung = _TX_URSPRUNG.set((slot_getrieben, spaete_grenze))
+        try:
+            stop_nr = self._stop_nr
+            for action in self.state_machine.drain_actions():
+                if action.kind == "TX_MESSAGE" and self._stop_nr != stop_nr:
+                    # Die Aktionen laufen der Reihe nach, ein Burst dauert 12,6 s.
+                    # Kommt in dieser Zeit ein Stop, gilt er auch fuer das, was
+                    # noch in dieser Liste steht (etwa das CQ nach dem RR73).
+                    # Geloggt wird trotzdem, nur gesendet nicht mehr.
+                    log.info("TX %r entfaellt: Sendeauftrag waehrend der vorigen Aktion verworfen",
+                             action.payload.get("message", ""))
+                    continue
+                self._action_log.append(LoggedAction(ts=datetime.now(UTC), action=action))
+                handler = self._action_handlers.get(action.kind)
+                if handler is None:
+                    log.warning("no handler for action %s", action.kind)
+                    continue
+                try:
+                    await handler(action.payload)
+                except Exception as exc:
+                    log.warning("action %s failed: %s", action.kind, exc)
+        finally:
+            _TX_URSPRUNG.reset(ursprung)
 
     async def _do_tx_message(self, payload: dict) -> None:
         """Real TX path: synth FT8 audio, key PTT, push samples, drop PTT.
@@ -11111,7 +11088,9 @@ class Orchestrator:
         lead = float(getattr(
             self.config.operating, "decoder_pre_decode_lead_s", 1.3) or 0.0)
         max_warten = max(2.5, lead + 1.0)
-        if self._in_late_ingest and 0.0 < rest_bis_grenze <= max_warten:
+        ursprung = _TX_URSPRUNG.get()
+        spaet = ursprung[1] is not None if ursprung is not None else self._in_late_ingest
+        if spaet and 0.0 < rest_bis_grenze <= max_warten:
             # Die Charge gehoert zum Slot DAVOR; wir stehen am Ende unseres
             # eigenen Sendeslots. Die naechste Grenze ist der Beginn SEINES
             # Slots: Bis 2026-11-14 wartete die Antwort sie ab und ging dann
@@ -11145,7 +11124,8 @@ class Orchestrator:
             self.state_machine.on_tx_ausgefallen(payload.get("kind"))
             self._schiebe_tx_auf(payload)
             return
-        if self.playback is None:
+        playback = self.playback
+        if playback is None:
             if self._record_tx_start_offset():
                 self._buche_tx_start(payload, text, audio_freq_hz)
             else:
@@ -11153,7 +11133,7 @@ class Orchestrator:
             return
 
         spaetestens = self._TX_HARTE_VERSPAETUNG_S
-        if not self._in_slot_tick or self._in_late_ingest:
+        if not self._tx_ist_slot_getrieben():
             spaetestens = min(spaetestens, config.operating.tx_latency_max_s)
         phase = self._slot_phase_s()
         if phase > spaetestens:
@@ -11224,16 +11204,32 @@ class Orchestrator:
                 log.error("PTT konnte nicht freigegeben werden: %s", exc)
                 return
 
+        if not auftrag_gueltig():
+            await self._do_stop_tx({})
+            self._tx_burst_active = False
+            return
+
         try:
-            if auftrag_gueltig():
-                self._buche_tx_start(payload, text, audio_freq_hz)
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.playback.play, pcm)
+            self._buche_tx_start(payload, text, audio_freq_hz)
+            self._spawn(self._spiele_tx_audio(playback.play, pcm), name="tx-audio")
+        except BaseException:
+            await self._do_stop_tx({})
+            self._tx_burst_active = False
+            raise
+
+    async def _spiele_tx_audio(self, play: Callable[[bytes], None], pcm: bytes) -> None:
+        # PTT-Stop und Rig-Poll laufen unabhaengig von der Audiowiedergabe.
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, play, pcm)
         except Exception as exc:
             log.error("playback failed mid-burst: %s", exc)
         finally:
             await self._do_stop_tx({})
             self._tx_burst_active = False
+
+    def _tx_ist_slot_getrieben(self) -> bool:
+        ursprung = _TX_URSPRUNG.get()
+        return ursprung[0] if ursprung is not None else self._in_slot_tick and not self._in_late_ingest
 
     async def _lies_rig_vor_tx(self) -> RigSnapshot | None:
         try:
@@ -11307,7 +11303,8 @@ class Orchestrator:
         from .slot_clock import FT4_SLOT_SECONDS, SLOT_SECONDS
         slot_s = FT4_SLOT_SECONDS if self.config.operating.mode == "FT4" else SLOT_SECONDS
         jetzt = time.time()
-        grenze = self._late_ingest_grenze
+        ursprung = _TX_URSPRUNG.get()
+        grenze = ursprung[1] if ursprung is not None else self._late_ingest_grenze
         if grenze is not None and jetzt >= grenze:
             # Spaete Charge: Unsere Slots beginnen an ihrer Grenze und danach
             # alle zwei Slots. Der naechste, der noch nicht begonnen hat. Bis
@@ -11345,10 +11342,14 @@ class Orchestrator:
         # Aussendung ungeprueft hinaus, auch wenn inzwischen jemand den VFO
         # auf eine fremde Frequenz gedreht hatte.
         await self._refresh_hw_for_control()
-        if not sm._check_guards(self._hardware_state):
+        if nr != self._tx_aufgeschoben_nr or not sm._check_guards(self._hardware_state):
             return
         payload["_aufgeschoben"] = True
-        await self._do_tx_message(payload)
+        ursprung = _TX_URSPRUNG.set((False, None))
+        try:
+            await self._do_tx_message(payload)
+        finally:
+            _TX_URSPRUNG.reset(ursprung)
 
     def _slot_phase_s(self) -> float:
         """Sekunden seit der letzten Slot-Grenze (Wanduhr, nicht Tick)."""
@@ -11391,7 +11392,7 @@ class Orchestrator:
         self._tx_start_offsets_s.append(round(phase, 3))
         del self._tx_start_offsets_s[:-10]
         op = self.config.operating
-        if not self._in_slot_tick or self._in_late_ingest:
+        if not self._tx_ist_slot_getrieben():
             if phase > op.tx_latency_max_s:
                 log.warning(
                     "manueller TX-Start %.1f s nach der Slot-Grenze — Burst entfaellt, "
@@ -11689,10 +11690,6 @@ class Orchestrator:
         try:
             async with session_scope() as s:
                 await repository.insert_qso(s, **qso_kwargs)
-            if self._zentrale is not None:
-                self._zentrale.neues_qso()
-            # v0.36.0 — bei Erfolg: ggf. frueher gespillte QSOs nachtragen.
-            await self._drain_spilled_qsos()
         except Exception as exc:
             # DATA-C1 (Audit 2026-05-30): ein abgeschlossenes QSO darf NIE
             # still verloren gehen. DB-Write gescheitert (volle SD, Lock,
@@ -11702,13 +11699,21 @@ class Orchestrator:
             log.error("LOG_QSO db write failed: %s — sichere QSO %s in Spill-Datei",
                       exc, qso_kwargs.get("call"))
             await self._spill_qso(qso_kwargs)
+            return
+
+        if self._zentrale is not None:
+            self._zentrale.neues_qso()
+        try:
+            await self._drain_spilled_qsos()
+        except Exception:
+            log.exception("QSO ist gespeichert; Nachtragen der Notdatei fehlgeschlagen")
 
     # ------------------------------------------------------------------ v0.39.0 Upload-Klassifizierung
     # DATA-H1/H2 (Audit 2026-05-30): QRZ/ClubLog markierten ein QSO bei
     # JEDEM Fehler als "hochgeladen" → transiente Fehler (Rate-Limit,
     # "could not reach login server") fuehrten zu stillem Upload-Verlust.
-    # Jetzt: nur bei KLAR harten Rejects aufgeben; transiente/mehrdeutige
-    # Fehler erneut versuchen, mit Ceiling als Backstop + Alarm.
+    # Bei QRZ und ClubLog bleibt eine Ablehnung offen. Nach 15 gewerteten
+    # Versuchen melden die Dienste den Rueckstand einmalig.
     _UPLOAD_MAX_ATTEMPTS: typing.ClassVar[int] = 15
     # Nach so vielen AUFEINANDERFOLGENDEN Drain-Zyklus-Crashes (nicht
     # einzelne QSO-Rejects, sondern die ganze Schleife wirft) → ntfy-Alarm.
@@ -12277,13 +12282,18 @@ class Orchestrator:
         call = qso_kwargs.get("call")
         if path is not None:
             try:
-                line = json.dumps(self._qso_to_jsonable(qso_kwargs))
-                with path.open("a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
+                line = json.dumps(self._qso_to_jsonable(qso_kwargs)).encode("utf-8")
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a+b") as fh:
+                    os.fchmod(fh.fileno(), 0o600)
+                    # Eine beim Stromausfall abgebrochene Zeile abtrennen.
+                    if fh.seek(0, os.SEEK_END):
+                        fh.seek(-1, os.SEEK_END)
+                        if fh.read(1) != b"\n":
+                            fh.write(b"\n")
+                    fh.write(line + b"\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
             except Exception as exc:  # noqa: BLE001 — letzter Strohhalm
                 log.error("QSO-SPILL fehlgeschlagen (%s) — QSO %s droht VERLOREN: %r",
                           exc, call, qso_kwargs)
@@ -12299,42 +12309,52 @@ class Orchestrator:
                 pass
 
     async def _drain_spilled_qsos(self) -> None:
-        """Trage gespillte QSOs in die DB nach. Best-effort, idempotent-genug:
-        erfolgreich geschriebene Zeilen fallen raus, noch fehlschlagende
-        bleiben fuer den naechsten Versuch erhalten."""
+        """Nachtragen, bis alle bestaetigten Zeilen sicher in SQLite stehen."""
         path = self._spill_path()
-        if path is None or not path.exists() or not self.db_enabled:
+        if path is None or not self.db_enabled:
             return
-        try:
-            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        except OSError:
-            return
-        if not lines:
-            return
-        remaining: list[str] = []
-        drained = 0
-        for line in lines:
+        async with self._qso_spill_drain_lock:
             try:
-                kwargs = self._qso_from_jsonable(json.loads(line))
-            except ValueError:
-                continue  # korrupte Zeile verwerfen
-            try:
-                async with session_scope() as s:
-                    await repository.insert_qso(s, **kwargs)
-                drained += 1
-            except Exception:
-                remaining.append(line)
-        from ..util.atomicfile import atomic_write_with_backup
-        if remaining:
-            atomic_write_with_backup(path, "\n".join(remaining) + "\n")
-        else:
-            try:
+                snapshot = path.read_bytes()
+            except FileNotFoundError:
+                return
+            remaining: list[bytes] = []
+            drained = 0
+            for line in snapshot.splitlines(keepends=True):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if not isinstance(rec, dict):
+                        raise ValueError("QSO record must be an object")
+                    kwargs = self._qso_from_jsonable(rec)
+                    async with session_scope() as session:
+                        inserted = await repository.replay_spilled_qso(session, **kwargs)
+                    drained += int(inserted)
+                except Exception:
+                    # Auch eine beschaedigte Zeile behalten. Sie kann noch
+                    # genug Informationen fuer eine manuelle Rettung enthalten.
+                    remaining.append(line)
+
+            # Zwischen Snapshot und letztem Commit darf _spill_qso weiter
+            # anhaengen. Ab dem erneuten Lesen bis zur Ablage gibt es kein
+            # await, daher ist der Vergleich mit dem anhaengenden Ende atomar
+            # gegenueber den Schreibern dieses Prozesses.
+            aktuell = path.read_bytes()
+            if not aktuell.startswith(snapshot):
+                log.warning("QSO-Notdatei wurde waehrend des Nachtrags von aussen geaendert")
+                return
+            offen = b"".join(remaining) + aktuell[len(snapshot):]
+            if not offen.strip():
                 path.unlink()
-            except OSError:
-                pass
-        if drained:
-            log.info("QSO-Spill: %d QSO(s) nachtraeglich in die DB geschrieben "
-                     "(%d verbleiben)", drained, len(remaining))
+            elif offen != aktuell:
+                from ..util.atomicfile import atomic_write_with_backup
+
+                atomic_write_with_backup(path, offen)
+            if drained:
+                log.info("QSO-Spill: %d QSO(s) nachgetragen", drained)
+                if self._zentrale is not None:
+                    self._zentrale.neues_qso()
 
     # ------------------------------------------------------------------ v0.15.0 reputation
     # Bail-Reason → Score-Delta. picked_another zaehlt NICHT (das ist
@@ -12798,6 +12818,7 @@ class Orchestrator:
                     rows = list(
                         (await s.execute(select(DbDxpeditionSchedule))).scalars()
                     )
+                    await s.commit()
                     for row in rows:
                         # tz-Angleich: SQLite gibt start/end_date naiv zurueck,
                         # now ist aware → Vergleich crasht sonst (gleiche
@@ -12853,6 +12874,7 @@ class Orchestrator:
                                 "DXpedition vorbei: %s aus Watchlist entfernt",
                                 row.call,
                             )
+                        await s.commit()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

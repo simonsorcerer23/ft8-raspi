@@ -4,6 +4,7 @@ naechsten erfolgreichen Write / beim Start nachgetragen."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -35,6 +36,8 @@ def _stub() -> SimpleNamespace:
         db_enabled=True,
         integrations=SimpleNamespace(ntfy=None),
         _spill_path=Orchestrator._spill_path,
+        _qso_spill_drain_lock=asyncio.Lock(),
+        _zentrale=None,
         _qso_to_jsonable=Orchestrator._qso_to_jsonable,
         _qso_from_jsonable=Orchestrator._qso_from_jsonable,
     )
@@ -77,3 +80,50 @@ async def test_drain_noop_without_spill_file(tmp_path) -> None:
     await create_all(default_user_callsign="DO3XR")
     # darf nicht crashen wenn keine Spill-Datei da ist
     await Orchestrator._drain_spilled_qsos(_stub())
+
+
+
+async def test_spill_preserves_concurrent_append_and_skips_already_committed_qso(tmp_path, monkeypatch):
+    from ft8_appliance.db import repository
+
+    init_engine(tmp_path / "qso.sqlite")
+    await create_all(default_user_callsign="DO3XR")
+    stub = _stub()
+    original = repository.replay_spilled_qso
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause(session, **fields):
+        entered.set()
+        await release.wait()
+        return await original(session, **fields)
+
+    monkeypatch.setattr(repository, "replay_spilled_qso", pause)
+    async with session_scope() as session:
+        await repository.insert_qso(session, **_qso_kwargs())
+    await Orchestrator._spill_qso(stub, _qso_kwargs())
+    drain = asyncio.create_task(Orchestrator._drain_spilled_qsos(stub))
+    await asyncio.wait_for(entered.wait(), 1)
+    await Orchestrator._spill_qso(stub, _qso_kwargs("K1ABC"))
+    release.set()
+    await drain
+
+    spill = tmp_path / "unlogged_qsos.jsonl"
+    assert "K1ABC" in spill.read_text()
+    await Orchestrator._drain_spilled_qsos(stub)
+    async with session_scope() as session:
+        assert (await session.scalars(select(Qso.call).order_by(Qso.id))).all() == ["W1AW", "K1ABC"]
+    assert not spill.exists()
+
+
+async def test_beschaedigter_spill_bleibt_erhalten(tmp_path):
+    init_engine(tmp_path / "qso.sqlite")
+    await create_all(default_user_callsign="DO3XR")
+    spill = tmp_path / "unlogged_qsos.jsonl"
+    spill.write_bytes(b'{"call":"\xff')
+    stub = _stub()
+    await Orchestrator._spill_qso(stub, _qso_kwargs())
+    await Orchestrator._drain_spilled_qsos(stub)
+    assert spill.read_bytes() == b'{"call":"\xff\n'
+    async with session_scope() as session:
+        assert (await session.scalars(select(Qso.call))).all() == ["W1AW"]

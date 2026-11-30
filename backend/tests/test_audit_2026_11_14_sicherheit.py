@@ -268,6 +268,10 @@ def test_nach_stop_kein_rr73_nachklang():
     assert not [a for a in sm.drain_actions() if a.kind == "TX_MESSAGE"]
 
 
+async def _warte_tx_audio(o: Orchestrator) -> None:
+    await asyncio.gather(*(t for t in o._bg_tasks if t.get_name() == "tx-audio"))
+
+
 async def test_stop_haelt_eine_schon_abgeholte_aussendung_auf(monkeypatch):
     """Das CQ nach dem RR73 wartete auf die Slot-Grenze und ging trotz Stop hinaus."""
     async def src(tick):
@@ -296,6 +300,7 @@ async def test_stop_haelt_eine_schon_abgeholte_aussendung_auf(monkeypatch):
         await echt(0)
     monkeypatch.setattr(orch_mod.asyncio, "sleep", _schlaf)
     await o.process_slot(_tick(0, 1_700_000_015.0))
+    await _warte_tx_audio(o)
     assert not sm.ctx.auto_cq and sm.state is State.IDLE
     assert len(gespielt) == 1                                 # nur das RR73
     assert len([c for c in o.rig.set_ptt.await_args_list if c.args == (True,)]) == 1
@@ -339,6 +344,7 @@ async def test_aufgeschobene_aussendung_geht_bei_gruenen_guards_hinaus(monkeypat
     payload = {"message": "W1AW DK9XR R-10", "kind": "r_report",
                "state": "QSO_REPORT", "freq_offset_hz": 1500}
     await o._sende_aufgeschoben(payload, o._tx_aufgeschoben_nr, time.time(), "W1AW")
+    await _warte_tx_audio(o)
     assert len([c for c in o.rig.set_ptt.await_args_list if c.args == (True,)]) == 1
 
 
@@ -801,7 +807,37 @@ async def test_valid_burst_keys_ptt_only_during_audio(monkeypatch):
         try:
             await o._refresh_hw_for_control()
             await o._do_tx_message({"message": "CQ DK9XR JN58", "kind": "cq"})
+            await _warte_tx_audio(o)
             assert ptt_during_audio == [True]
             assert not await client.get_ptt()
         finally:
             await client.close()
+
+
+
+async def test_start_and_stop_do_not_wait_for_audio_worker(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    o = _orch(_cfg())
+    monkeypatch.setattr(o, "_slot_phase_s", lambda: 0.02)
+    audio_entered = asyncio.Event()
+    audio_release = Event()
+    loop = asyncio.get_running_loop()
+
+    def play(_pcm):
+        loop.call_soon_threadsafe(audio_entered.set)
+        audio_release.wait(timeout=3)
+
+    o.playback = SimpleNamespace(play=play)
+    try:
+        await asyncio.wait_for(o.handle_start_cq(), 1)
+        await asyncio.wait_for(audio_entered.wait(), 1)
+        assert o._tx_burst_active
+        await asyncio.wait_for(o.handle_stop(), 1)
+        o.rig.set_ptt.assert_any_await(False)
+        assert o._tx_burst_active
+    finally:
+        audio_release.set()
+        await _warte_tx_audio(o)
+    assert not o._tx_burst_active

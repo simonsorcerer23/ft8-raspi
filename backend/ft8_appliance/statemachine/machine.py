@@ -1082,7 +1082,7 @@ class StateMachine:
                 heard_them_with_other = any(
                     d.call_from == their_call
                     and d.call_to is not None
-                    and d.call_to != self.ctx.tx_callsign
+                    and not _hashed_match(d.call_to, self.ctx.tx_callsign)
                     for d in decodes
                 )
                 charge = self._chargen_regulaer
@@ -1236,7 +1236,7 @@ class StateMachine:
             heard_them_with_other = any(
                 d.call_from == their_call
                 and d.call_to is not None
-                and d.call_to != self.ctx.tx_callsign
+                and not _hashed_match(d.call_to, self.ctx.tx_callsign)
                 for d in decodes
             )
             if heard_them_with_other:
@@ -1325,6 +1325,15 @@ class StateMachine:
             self.ctx.cq_count = 0
             self.state = State.CQ_CALLING
 
+        if self.state is State.QSO_GRACE:
+            # Das Schliessen belegt seinen TX-Slot. Erst danach lauschen
+            # wir auf einen Repeat, bevor der normale CQ-Takt weitergeht.
+            if any(aktion.kind == "TX_MESSAGE" for aktion in self._pending):
+                return
+            self._grace_ticks_remaining -= 1
+            if self._grace_ticks_remaining <= 0:
+                self._exit_grace(hw)
+
         # In CQ_CALLING senden wir nur in der konfigurierten Slot-
         # Haelfte (even oder odd). Der andere Slot bleibt frei zum
         # Empfang von Antwortern. Sebastian sah 2026-05-23 dass ohne
@@ -1362,6 +1371,8 @@ class StateMachine:
                 self.ctx.cq_count = 0
                 self.state = State.IDLE
                 return
+            if any(aktion.kind == "TX_MESSAGE" for aktion in self._pending):
+                return  # A closing 73 already owns this slot.
             # Slot-Parity: nur in der konfigurierten Slot-Haelfte senden,
             # der andere Slot bleibt RX. Sebastian sah 2026-05-23 dass
             # ohne Filter TX in JEDEM Slot → 0 RX-Decodes → Funkstille.
@@ -1399,13 +1410,6 @@ class StateMachine:
                 log.info("QSO_REPORT timeout — %s never closed, returning to IDLE",
                          their_call)
                 self._bail_qso_with_cooldown(their_call, "report_never_closed")
-        elif self.state is State.QSO_GRACE:
-            # 1-Slot-Fenster fuer Partner-RR73-Repeat. Wenn der Slot
-            # rum ist ohne Repeat -> normaler Continuation-Pfad
-            # (auto_cq → CQ_CALLING; sonst IDLE).
-            self._grace_ticks_remaining -= 1
-            if self._grace_ticks_remaining <= 0:
-                self._exit_grace(hw)
 
     # ------------------------------------------------------------------ TX-emit helpers
     # Default audio-frequency for own-initiated CQs. The orchestrator may
@@ -1594,7 +1598,7 @@ class StateMachine:
             "n_candidates": None,
             "was_tailend": art == "inbound_report",
             "hunt_priority": None,
-            "psk_snr": self.ctx.psk_snr.get(call_u) or self.ctx.psk_snr.get(key),
+            "psk_snr": self._psk_snr_for_call(call_u),
             # Auch fuer eingehende Anrufe: Ob der Gate-Arm galt, entscheidet
             # ja gerade darueber, ob wir in diesem Slot CQ rufen konnten.
             "fern_gate": bool(self.ctx.hunt_sole_dx_arm),
@@ -2029,7 +2033,9 @@ class StateMachine:
             return False
         ihr = self.qso.their_call
         return any(
-            d.call_from == ihr and _hashed_match(d.call_to, self.ctx.tx_callsign)
+            _hashed_match(d.call_from, ihr)
+            and _hashed_match(d.call_to, self.ctx.tx_callsign)
+            and (d.call_from == ihr or d.call_to == self.ctx.tx_callsign)
             for d in decodes
         )
 
@@ -2202,32 +2208,14 @@ class StateMachine:
         self.state = State.QSO_GRACE
 
     def _exit_grace(self, hw: HardwareState) -> None:
-        """Beende QSO_GRACE — normaler Continuation-Pfad.
-
-        ``hw`` ist Pflicht, weil der auto_cq-Zweig unten ein TX_MESSAGE
-        emittiert. Vorher lief dieser Weg an den Guards vorbei: nach jedem
-        abgeschlossenen QSO ging im auto_cq-Betrieb ungeprueft ein CQ
-        raus — und das ist der Normalfall im Dauerbetrieb, nicht die
-        Ausnahme.
-        """
+        """CQ wieder vormerken. Den Sendezeitpunkt entscheidet on_slot_tick."""
         self._grace_partner_call = None
         self._grace_ticks_remaining = 0
-        if self.ctx.auto_cq and not self._check_guards(hw):
-            # _check_guards hat bereits TX_LOCKED gesetzt + STOP_TX
-            # emittiert. Sticky wie ueberall sonst: der Operator muss den
-            # Lock quittieren, sonst laeuft die Box nach einem SWR-Spike
-            # einfach weiter CQ rufend.
-            return
-        if self.ctx.auto_cq:
-            # WSJT-Z-style: keep calling after each completed QSO until
-            # the user hits Stop. Reset cq_count so periodic retransmit
-            # timing in on_slot_tick stays sane (auch der Idle-Watchdog
-            # in Finding 1 nutzt cq_count als Schwelle).
+        if not self.ctx.auto_cq or self._nichts_neues():
+            self.state = State.IDLE
+        elif self._check_guards(hw):
             self.state = State.CQ_CALLING
             self.ctx.cq_count = 0
-            self._emit_cq()
-        else:
-            self.state = State.IDLE
 
     # ------------------------------------------------------------------ hunting helpers
     def _build_synthetic_tail_end_decodes(
@@ -2818,7 +2806,7 @@ class StateMachine:
             _v = list(cqs)
             cqs = [
                 d for d in cqs
-                if (d.call_from or "").upper() not in self.ctx.soft_blacklist
+                if base_call(d.call_from) not in self.ctx.soft_blacklist
             ]
             self._buche_filter("soft_blacklist", _v, cqs)
         # 2026-09-10 — Trennlinie bei den Filtern: Gates, die fragen "lohnt
@@ -3219,7 +3207,7 @@ _CALL_RE = r"[A-Z0-9/]{3,11}"
 def _find_answer_to_us(decodes: Iterable[DecodedMsg], my_call: str) -> DecodedMsg | None:
     """Decode like ``DK9XR W1AW FN31`` — someone calling us with their grid."""
     for d in decodes:
-        if d.call_to == my_call and d.grid:
+        if d.call_to == my_call and d.grid and _is_usable_partner_call(d.call_from):
             return d
     return None
 
@@ -3236,7 +3224,7 @@ def _find_answer_with_report_to_us(
     as a tail-end opener.
     """
     for d in decodes:
-        if d.call_to != my_call:
+        if d.call_to != my_call or not _is_usable_partner_call(d.call_from):
             continue
         if d.grid:
             # That's a grid-answer, handled by _find_answer_to_us

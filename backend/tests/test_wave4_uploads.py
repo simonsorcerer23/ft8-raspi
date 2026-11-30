@@ -189,7 +189,7 @@ async def test_clublog_bulk_ceiling_sends_one_aggregated_push(tmp_path, monkeypa
         done = list((await s.execute(
             select(Qso.call).where(Qso.clublog_uploaded == True)  # noqa: E712
         )).scalars())
-    assert len(done) == 6  # aufgegeben = markiert, wie vorher
+    assert done == []  # Eine abgelehnte Charge bleibt offen.
 
 
 class _Ntfy:
