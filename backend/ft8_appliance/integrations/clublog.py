@@ -29,7 +29,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from ..util.adif import adif_mode
+from ..util.adif import adi_field, adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -60,11 +60,7 @@ def _qso_to_adif(qso: Qso, my_call: str) -> str:
     der Output identisch zu QRZ-Upload.
     """
 
-    def fld(name: str, value: object) -> str:
-        if value is None:
-            return ""
-        s = str(value)
-        return f"<{name}:{len(s)}>{s}"
+    fld = adi_field
 
     start: datetime = qso.qso_start
     qso_date = start.strftime("%Y%m%d")

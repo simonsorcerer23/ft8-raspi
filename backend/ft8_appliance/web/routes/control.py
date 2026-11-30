@@ -438,14 +438,20 @@ class BandSwitchRequest(BaseModel):
 async def switch_band(
     req: BandSwitchRequest, orch: Orchestrator = Depends(get_orchestrator)
 ) -> ControlResponse:
-    """Switch the rig to the configured FT8 frequency of *band*."""
+    """Switch the rig to the dial of the selected digital mode."""
     band_cfg = next((b for b in orch.config.bands if b.name == req.band), None)
     if band_cfg is None:
         return ControlResponse(
             ok=False, state=orch.status().state,
             detail=f"band {req.band} not configured",
         )
-    freq_hz = band_cfg.freq_for_mode(orch.config.operating.mode) * 1000
+    mode = orch.config.operating.mode
+    freq_khz = band_cfg.freq_for_mode(mode)
+    if freq_khz is None:
+        return ControlResponse(
+            ok=False, state=orch.status().state, detail=f"{mode}: {req.band}",
+        )
+    freq_hz = freq_khz * 1000
     try:
         await orch.handle_set_freq(freq_hz)
         # PKTUSB (= IC-7300 "USB-D") statt Plain-USB — sonst routet das

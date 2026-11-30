@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ..util.adif import adif_mode
+from ..util.adif import adi_field, adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -70,11 +70,8 @@ class LotwErgebnis:
         return self.code == 8
 
 
-def _feld(name: str, wert: object) -> str:
-    if wert is None:
-        return ""
-    s = str(wert).strip()
-    return f"<{name}:{len(s)}>{s}" if s else ""
+def _feld(name: str, value: object) -> str:
+    return adi_field(name, str(value).strip()) if value is not None else ""
 
 
 def baue_adif(qsos: list[Qso]) -> str:

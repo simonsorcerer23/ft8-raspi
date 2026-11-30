@@ -1,4 +1,5 @@
 <script>
+  import { parse, stringify } from 'yaml';
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
   import { t } from '../lib/i18n.svelte.js';
@@ -70,6 +71,8 @@
   let saved = $state(false);
   let yamlMode = $state(false);
   let yamlText = $state('');
+  let formBaseline = null;
+  let switching = $state(false);
   let detecting = $state(false);
   let detectMsg = $state(null);
 
@@ -139,22 +142,15 @@
       s += `${ind(2)}max_power_w: ${c.rig.max_power_w != null && c.rig.max_power_w !== '' ? c.rig.max_power_w : 'null'}\n`;
       s += `${ind(2)}audio_card_hint: ${JSON.stringify(c.rig.audio_card_hint ?? '')}\n`;
     }
-    if (c.bands?.length) {
-      s += `\nbands:\n`;
-      for (const b of c.bands) {
-        // freq_khz_ft4 nur emittieren wenn gesetzt — sonst greift im
-        // Backend der FT4_DEFAULT_DIALS-Fallback aus dem Bandplan.
-        const ft4 = (b.freq_khz_ft4 != null && b.freq_khz_ft4 !== '')
-          ? `, freq_khz_ft4: ${b.freq_khz_ft4}` : '';
-        s += `${ind(2)}- { name: "${b.name}", freq_khz: ${b.freq_khz}${ft4} }\n`;
-      }
-    }
-    if (c.antennas?.length) {
-      s += `\nantennas:\n`;
-      for (const a of c.antennas) {
-        s += `${ind(2)}- { name: ${JSON.stringify(a.name)}, bands: ${JSON.stringify(a.bands)}, auto_band_switch: ${a.auto_band_switch === true} }\n`;
-      }
-    }
+    const yamlLists = {
+      bands: (c.bands ?? []).map(b => ({
+        ...b,
+        freq_khz_ft4: b.freq_khz_ft4 ?? null,
+      })),
+      antennas: c.antennas ?? [],
+    };
+    s += '\n' + stringify(yamlLists, { version: '1.1', directives: false });
+
     s += `\noperating:\n`;
     // Emittiere ALLE Felder die das Backend kennt — sonst füllt
     // Pydantic die fehlenden mit Defaults und überschreibt die
@@ -261,16 +257,65 @@
   }
 
   onMount(async () => {
-    try { cfg = await api.config(); yamlText = configToYaml(cfg); }
+    try { cfg = await api.config(); }
     catch (e) { error = e.message; }
   });
+
+  const parseConfigYaml = text => parse(text, { version: '1.1' }) ?? {};
+
+  // Form edits overlay only the fields changed since the YAML preview.
+  function overlayForm(draft, previous, current) {
+    if (JSON.stringify(previous) === JSON.stringify(current)) return draft;
+    if (previous == null || current == null) return current;
+    if (Array.isArray(current)) {
+      if (!Array.isArray(previous) || !Array.isArray(draft)
+          || !current.every(x => typeof x?.name === 'string')) return current;
+      return current.map(item => {
+        const old = previous.find(x => x.name === item.name);
+        const raw = draft.find(x => x.name === item.name);
+        return raw && old ? overlayForm(raw, old, item) : item;
+      });
+    }
+    if (typeof current !== 'object' || typeof previous !== 'object') return current;
+    const entries = Object.entries(current)
+      .filter(([key, value]) => JSON.stringify(previous[key]) !== JSON.stringify(value))
+      .map(([key, value]) => [key, overlayForm(draft?.[key], previous[key], value)]);
+    return { ...draft, ...Object.fromEntries(entries) };
+  }
+
+  function yamlWithFormEdits() {
+    const form = configToYaml(cfg);
+    if (!formBaseline) return form;
+    const current = parseConfigYaml(form);
+    if (JSON.stringify(current) === JSON.stringify(formBaseline)) return yamlText;
+    const draft = overlayForm(parseConfigYaml(yamlText), formBaseline, current);
+    return stringify(draft, { version: '1.1', directives: false });
+  }
+
+  async function switchView(event) {
+    const target = event.currentTarget.checked;
+    event.currentTarget.checked = yamlMode;
+    switching = true; error = null;
+    try {
+      if (target) {
+        yamlText = yamlWithFormEdits();
+      } else {
+        const validated = await api.previewConfig(yamlText);
+        formBaseline = parseConfigYaml(configToYaml(validated));
+        cfg = validated;
+      }
+      yamlMode = target;
+    } catch (e) { error = e.message; }
+    finally { switching = false; }
+  }
 
   async function save() {
     saving = true; error = null; saved = false;
     try {
-      const yaml = yamlMode ? yamlText : configToYaml(cfg);
+      const yaml = yamlMode ? yamlText : yamlWithFormEdits();
       const r = await api.saveConfig(yaml);
       cfg = r;
+      formBaseline = null;
       yamlText = configToYaml(cfg);
       saved = true;
       setTimeout(() => { saved = false; }, 3000);
@@ -356,7 +401,7 @@
   <header>
     <h2>{t('cfg.title')}</h2>
     <label class="mode-toggle">
-      <input type="checkbox" bind:checked={yamlMode}/>
+      <input type="checkbox" checked={yamlMode} onchange={switchView} disabled={!cfg || switching || saving}/>
       <span>{t('cfg.yaml_mode')}</span>
     </label>
   </header>
@@ -479,22 +524,22 @@
                     title={t('cfg.remove_band_title')}>×</button>
           </div>
           <!-- FT4-Reihe (gleicher Band-Index, b.freq_khz_ft4) -->
-          {#if b.freq_khz_ft4 != null || ft4Default != null}
+          {#if b.ft4_enabled !== false}
             <div class="row band-row band-row-ft4">
               <span class="band-name-mirror">↪ {b.name}</span>
               <span class="mode-badge ft4">FT4</span>
               <input type="number" bind:value={b.freq_khz_ft4}
-                     placeholder={ft4Default ?? 'auto'} min="1800"
+                     placeholder={ft4Default ?? b.freq_khz} min="1800"
                      class="band-freq"/>
               <button class="rm-ft4"
-                      onclick={() => { b.freq_khz_ft4 = null; cfg.bands = cfg.bands; }}
+                      onclick={() => { b.ft4_enabled = false; }}
                       title={t('cfg.remove_ft4_title')}>×&nbsp;FT4</button>
             </div>
           {:else}
             <div class="row band-row band-row-ft4-add">
               <span class="band-name-mirror">↪ {b.name}</span>
               <button class="add-ft4"
-                      onclick={() => { b.freq_khz_ft4 = FT4_DEFAULT_DIALS[b.name] ?? null; cfg.bands = cfg.bands; }}>
+                      onclick={() => { b.ft4_enabled = true; }}>
                 {t('cfg.enable_ft4', { band: b.name })}
               </button>
             </div>
@@ -510,7 +555,7 @@
             <input type="text" bind:value={a.name} placeholder="endfed_2040"
                    class="ant-name"/>
             <div class="band-chips">
-              {#each cfg.bands as b (b.name)}
+              {#each cfg.bands as b}
                 <label class="chip">
                   <input type="checkbox"
                          checked={a.bands.includes(b.name)}
@@ -860,7 +905,7 @@
     {/if}
 
     <div class="actions">
-      <button class="primary" onclick={save} disabled={saving}>
+      <button class="primary" onclick={save} disabled={saving || switching}>
         {saving ? t('cfg.saving') : t('cfg.save')}
       </button>
       {#if saved}<span class="status ok">{t('cfg.saved')}</span>{/if}

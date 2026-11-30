@@ -41,7 +41,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, overload
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .. import i18n as _i18n
 from .._version import __version__ as _app_version
@@ -70,6 +71,7 @@ def _as_utc(dt: "datetime | None") -> "datetime | None":
         return dt.replace(tzinfo=UTC)
     return dt
 from ..db import repository, session_scope
+from ..db import qso_spool
 from ..db.models import Blacklist as DbBlacklist
 from ..db.models import CallReputation as DbCallReputation
 from ..db.models import Decode as DbDecode
@@ -99,6 +101,7 @@ from ..integrations import (
     PskReporterClient,
     QrzClient,
 )
+from ..integrations.base import Integration
 from ..integrations.mf_lookup import get_mf_lookup
 from ..integrations.psk_bandaktivitaet import ModusMeldungen, modus_meldungen
 from ..util.propagation import _BAND_TO_HAMQSL_BUCKET as HAMQSL_BANDGRUPPE
@@ -335,6 +338,13 @@ class IntegrationContainer:
     ntfy: NtfyClient | None = None
     cty: CtyDat | None = None  # offline DXCC lookup, loaded at boot
     dx_cluster: DxClusterClient | None = None
+    def http_clients(self) -> set[Integration]:
+        return {
+            client for client in (self.qrz, self.hamqth, self.hamqsl, self.psk_reporter,
+                                  self.blitzortung, self.ntfy)
+            if isinstance(client, Integration)
+        }
+
 
 log = logging.getLogger(__name__)
 # (regulaerer Slot, Grenze der spaeten Decode-Charge), pro Aufrufer.
@@ -1123,6 +1133,9 @@ class Orchestrator:
     _gps_country_consistent_since: float = field(default=0.0, init=False)
     _gps_last_pushed_country: str | None = field(default=None, init=False)
     integrations: IntegrationContainer = field(default_factory=IntegrationContainer, init=False)
+    _retired_integrations: set[Integration] = field(default_factory=set, init=False)
+    _integration_close_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _preflight_task: asyncio.Task | None = field(default=None, init=False)
     # Failure-defaults: before the first _refresh_hardware_state() we want
     # every guard to FAIL, not pass. That way a control-button pressed
     # in the brief window between start() and the first slot can't TX on
@@ -1352,12 +1365,7 @@ class Orchestrator:
         self._spawn(self._continent_prior_loop(), name="continent-prior")
         self._starte_zentrale_falls_konfiguriert()
         self._spawn(self._dx_cluster_hint_loop(), name="dx-cluster-hint")
-        self._starte_logbuch_uploads_falls_noetig()
-        if self.config.integrations.qrz.logbook_api_key:
-            self._spawn(self._qrz_logbook_sync_loop(), name="qrz-logbook-sync")
-        self.starte_eqsl_loop_falls_noetig("Start")
-        self.starte_lotw_loop_falls_noetig("Start")
-        self.starte_qsl_inbox_loop_falls_noetig("Start")
+        self._reconcile_logbook_tasks("Start")
         # v0.22.0 — GPS-based DX-country detection loop
         self._spawn(self._gps_country_detect_loop(), name="gps-country-detect")
         # Audit 2026-09-06 A4: der AP-Fallback wurde von NICHTS ausgeloest —
@@ -1574,7 +1582,24 @@ class Orchestrator:
                 log.info("cty.dat loaded (%d entries)", len(c.cty))
         except Exception as exc:
             log.warning("cty.dat load failed: %s", exc)
+        previous = self.integrations
         self.integrations = c
+        retired = previous.http_clients() - c.http_clients()
+        if retired:
+            self._retired_integrations.update(retired)
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self._spawn(self._close_retired_integrations(), name="integration-close")
+
+    async def _close_retired_integrations(self) -> None:
+        async with self._integration_close_lock:
+            for client in tuple(self._retired_integrations):
+                try:
+                    await client.retire()
+                except Exception as exc:
+                    _log_loop_exc("integration-close", exc)
+                else:
+                    self._retired_integrations.discard(client)
 
     def _sync_global_integrations_from_operator(self, op: "OperatorConfig") -> None:
         """Globale integrations.qrz + integrations.ntfy aus dem aktiven
@@ -2065,12 +2090,17 @@ class Orchestrator:
         except ValueError:
             return  # operators leer (Wizard-Mode)
         self._init_integrations()
+        self._reconcile_logbook_tasks("Operator-Zugangsdaten geaendert")
+
+    def _reconcile_logbook_tasks(self, anlass: str) -> None:
         self._starte_logbuch_uploads_falls_noetig()
-        # Neue eQSL-Zugangsdaten sollen sofort greifen, nicht erst nach
-        # einem Neustart — hierher kommt der PATCH-Weg.
-        self.starte_eqsl_loop_falls_noetig("Operator-Zugangsdaten geaendert")
-        self.starte_lotw_loop_falls_noetig("Operator-Zugangsdaten geaendert")
-        self.starte_qsl_inbox_loop_falls_noetig("Operator-Zugangsdaten geaendert")
+        if self.config.integrations.qrz.logbook_api_key and not any(
+            not t.done() and t.get_name() == "qrz-logbook-sync" for t in self._bg_tasks
+        ):
+            self._spawn(self._qrz_logbook_sync_loop(), name="qrz-logbook-sync")
+        self.starte_eqsl_loop_falls_noetig(anlass)
+        self.starte_lotw_loop_falls_noetig(anlass)
+        self.starte_qsl_inbox_loop_falls_noetig(anlass)
 
     async def switch_operator(self, callsign: str) -> None:
         """Aktiven Operator wechseln (Hot-Swap, Sebastian 2026-05-23).
@@ -2112,8 +2142,8 @@ class Orchestrator:
         # Worked-Sets + Blacklist neu hydratisieren (auf neuen User filtern) (sonst inkonsistent in DB)
         await self._hydrate_from_db()
         self._qrz_historie_laden()
-        # Integrations (QRZ, ntfy) neu mit den per-Operator-Credentials
         self._init_integrations()
+        self._reconcile_logbook_tasks("Operatorwechsel")
         # Regel seit 2026-11-18 (Sebastian): nach dem Wechsel 50 % dessen, was
         # Rig und Lizenzklasse auf dem aktuellen Band zulassen (IC-7300 50 W,
         # FT-817 2 W) — nicht mehr der feste Profilwert. Mit dem DO3XR-Profil
@@ -2136,7 +2166,9 @@ class Orchestrator:
         # v0.28.0 — Pre-Flight im Hintergrund: warnt aufs Handy wenn der
         # neue On-Air-Call nicht sauber in QRZ/ClubLog angelegt ist. Non-
         # blocking (kein Switch-Delay) + single-shot (ClubLog-Firewall-safe).
-        self._preflight_task = asyncio.create_task(
+        if self._preflight_task is not None:
+            self._preflight_task.cancel()
+        self._preflight_task = self._spawn(
             self._preflight_warn(self.effective_tx_call(new_op)),
             name="preflight-warn",
         )
@@ -2145,10 +2177,12 @@ class Orchestrator:
         from ..statemachine.states import State
 
         sm = self.state_machine
-        if sm.qso is not None:
+        if sm.qso is not None or sm.state is State.QSO_GRACE:
             sm.qso = None
             if sm.state is not State.TX_LOCKED:
                 sm.state = State.IDLE
+        sm._grace_partner_call = None
+        sm._grace_ticks_remaining = 0
         sm.ctx.recent_logged.clear()
         sm.ctx.recent_qso_ctx.clear()
         sm.ctx.recent_until.clear()
@@ -2460,12 +2494,14 @@ class Orchestrator:
                 )).all()
                 self._watchlist_calls = set()
                 self._watchlist_sources = {}
+                self._watchlist_last_alert.clear()
                 for c_, src_ in wl_rows:
                     if not c_:
                         continue
                     norm = c_.upper()
                     self._watchlist_calls.add(norm)
-                    self._watchlist_sources[norm] = (src_ or "manual")
+                    if self._watchlist_sources.get(norm) != "manual":
+                        self._watchlist_sources[norm] = src_ or "manual"
                 # v0.17.0 — Watchlist-Calls in den Hint-Decoder-Hash-Table
                 # pushen damit marginal-decodes (z.B. -22 dB SNR fuer
                 # DXpeditions) eher mit-gefunden werden. Selbe Logik wie
@@ -2684,57 +2720,17 @@ class Orchestrator:
                 await task
         self._bg_tasks.clear()
         self._tx_burst_active = False
+        self._retired_integrations.update(self.integrations.http_clients())
+        await self._close_retired_integrations()
+        if self.integrations.dx_cluster is not None:
+            await self.integrations.dx_cluster.stop()
         await self.rig.close()
         await self.gps.close()
 
     def status(self) -> OrchestratorStatus:
-        # Aktives Band aus rig.freq_hz ableiten. Sebastian-Bugfix v0.4.3:
-        # mode-aware — matcht gegen FT8-Dial UND FT4-Subband (vorher nur
-        # band.freq_khz, der FT4-Subband 14.080 wurde nicht als 20m
-        # erkannt und active_band blieb None → Antennen-Guard locked).
-        active_band: str | None = None
-        effective_max: int | None = None
-        if self._last_rig.freq_hz is not None:
-            freq_khz = self._last_rig.freq_hz / 1000.0
-            for band in self.config.bands:
-                for candidate_khz in (band.freq_for_mode("FT8"),
-                                       band.freq_for_mode("FT4")):
-                    if abs(candidate_khz - freq_khz) <= 50:
-                        active_band = band.name
-                        effective_max = self.config.effective_max_power_w(band.name)
-                        break
-                if active_band is not None:
-                    break
-        # Bandwechsel-Detection (Sebastian 2026-05-24, v0.2.3): wenn das
-        # Band wechselt, Safety-Floor neu anwenden — Per-Band-Cap kann
-        # niedriger als rig-max sein. Wir feuern nur bei active_band !=
-        # _last_active_band UND active_band is not None (Skip wenn rig
-        # auf nicht-bekannter Frequenz parkt). Variante B clamp-down-only
-        # ehrt QRP-Settings darunter weiterhin. status() ist sync, daher
-        # Fire-and-Forget via create_task. Wenn kein Loop laeuft (Test-
-        # Context ohne asyncio) skippen wir leise.
-        if active_band is not None and active_band != self._last_active_band:
-            prev_band = self._last_active_band
-            # _last_active_band JETZT setzen, sonst spawnt jeder status-
-            # Poll bis der Task abgearbeitet ist erneut einen Task.
-            self._last_active_band = active_band
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(
-                    self._apply_tx_power_safety_floor(
-                        "band_change", band=active_band
-                    ),
-                    name=f"safety-floor-band-{active_band}",
-                )
-                log.info(
-                    "band change detected %s -> %s, scheduled tx-power safety-floor",
-                    prev_band or "?", active_band,
-                )
-            except RuntimeError:
-                # Kein laufender Loop (z.B. sync Test-Aufruf von status()).
-                # In dem Fall hat status() ohnehin nichts mit echtem Rig
-                # zu tun, also kein Safety-Issue.
-                pass
+        band_cfg = self._band_for_rig_freq(self._last_rig.freq_hz)
+        active_band = band_cfg.name if band_cfg else None
+        effective_max = self.config.effective_max_power_w(active_band) if active_band else None
         rx_audio_dbfs = self._rx_audio_dbfs()
         # Peak-Hold mit 6 dB/sec Decay. Wenn der Burst kommt, springt die
         # Anzeige sofort hoch; danach fällt sie sanft auf den Rauschpegel.
@@ -2982,9 +2978,10 @@ class Orchestrator:
         # ALC-Sperre blieb der letzte, zu hohe Wert stehen, und der Guard
         # sperrte beim naechsten Sendeversuch sofort wieder: Bis 2026-11-14
         # half nur ein Neustart des Dienstes.
-        self._last_alc_pct = None
-        self._swr_cut_gesperrt = False
-        self.state_machine.on_user_reset_lock()
+        async with self._tx_entscheidung():
+            self._last_alc_pct = None
+            self._swr_cut_gesperrt = False
+            self.state_machine.on_user_reset_lock()
 
     async def handle_reply_to(self, decoded: DecodedMsg) -> None:
         stop_nr = self._stop_nr
@@ -3010,12 +3007,7 @@ class Orchestrator:
         off, ntfy-Push, dann poweroff. sebastian-NOPASSWD-sudoers
         erlaubt /sbin/poweroff."""
         import subprocess
-        self.state_machine.on_user_stop()
-        await self._drain_actions()
-        try:
-            await self.rig.set_ptt(False)
-        except Exception:
-            pass
+        await self.handle_panic()
         if self.integrations.ntfy and self.integrations.ntfy.enabled:
             try:
                 await self.integrations.ntfy.notify(
@@ -3041,12 +3033,7 @@ class Orchestrator:
         hoch (kein Vor-Ort-Eingriff noetig).
         """
         import subprocess
-        self.state_machine.on_user_stop()
-        await self._drain_actions()
-        try:
-            await self.rig.set_ptt(False)
-        except Exception:
-            pass
+        await self.handle_panic()
         if self.integrations.ntfy and self.integrations.ntfy.enabled:
             try:
                 await self.integrations.ntfy.notify(
@@ -3217,15 +3204,11 @@ class Orchestrator:
 
     async def handle_skip_qso(self) -> None:
         """Drop the current QSO without logging it. Returns to IDLE."""
-        self._stop_nr += 1
-        self._tx_aufgeschoben_nr += 1
-        self.state_machine.on_user_skip_qso()
-        self._halte_swr_sperre()
-        await self._drain_actions()
-        try:
-            await self.rig.set_ptt(False)
-        except Exception as exc:
-            log.warning("skip_qso PTT-off failed: %s", exc)
+        async with self._tx_entscheidung():
+            self._stop_nr += 1
+            self._tx_aufgeschoben_nr += 1
+            self.state_machine.on_user_skip_qso()
+            self._halte_swr_sperre()
 
     async def handle_blacklist_add(self, call: str, reason: str | None = None) -> None:
         """Add a callsign to the blacklist (in-memory + DB persistence)."""
@@ -3233,14 +3216,12 @@ class Orchestrator:
         if not call:
             return
         self.state_machine.ctx.blacklist.add(call)
+        my_call = self.config.operator.callsign
         try:
             async with session_scope() as s:
-                exists = await s.get(DbBlacklist, call)
-                if exists is None:
-                    s.add(DbBlacklist(
-                        call=call, added=datetime.now(UTC), reason=reason,
-                        user_callsign=self.config.operator.callsign
-                    ))
+                await s.execute(sqlite_insert(DbBlacklist).values(
+                    call=call, added=datetime.now(UTC), reason=reason, user_callsign=my_call,
+                ).on_conflict_do_nothing())
         except Exception as exc:
             log.warning("blacklist DB persist failed: %s", exc)
 
@@ -3780,11 +3761,12 @@ class Orchestrator:
     async def handle_blacklist_remove(self, call: str) -> None:
         call = call.upper().strip()
         self.state_machine.ctx.blacklist.discard(call)
+        my_call = self.config.operator.callsign
         try:
             async with session_scope() as s:
-                row = await s.get(DbBlacklist, call)
-                if row is not None:
-                    await s.delete(row)
+                await s.execute(delete(DbBlacklist).where(
+                    DbBlacklist.call == call, DbBlacklist.user_callsign == my_call,
+                ))
         except Exception as exc:
             log.warning("blacklist DB delete failed: %s", exc)
 
@@ -3809,7 +3791,8 @@ class Orchestrator:
             return
         my_call = self.config.operator.callsign
         self._watchlist_calls.add(call)
-        self._watchlist_sources[call] = source
+        if self._watchlist_sources.get(call) != "manual":
+            self._watchlist_sources[call] = source
         # v0.17.0 — sofort in den Hint-Decoder-Hash-Table pushen damit
         # ab dem naechsten Slot marginal-Decodes des Calls funktionieren.
         try:
@@ -3820,43 +3803,58 @@ class Orchestrator:
             pass
         try:
             async with session_scope() as s:
-                exists = await s.get(DbWatchlist, call)
-                if exists is None:
-                    s.add(DbWatchlist(
-                        call=call,
-                        user_callsign=my_call,
-                        added=datetime.now(UTC),
-                        note=note,
-                        source=source,
-                    ))
+                if source == "ng3k_auto":
+                    await s.execute(sqlite_insert(DbWatchlist).values(
+                        call=call, added=datetime.now(UTC), note=note, source=source,
+                    ).on_conflict_do_nothing())
                 else:
-                    # Note aktualisieren falls neuer Wert mitkam.
-                    if note is not None:
-                        exists.note = note
-                    # Operator-Pflege falls Eintrag global verwaist war.
-                    if exists.user_callsign is None:
-                        exists.user_callsign = my_call
-                    # Source NICHT downgraden: ein manueller Eintrag
-                    # bleibt manuell auch wenn NG3K ihn spaeter sehen
-                    # wuerde. Aber upgraden ist OK (manual schlaegt
-                    # ng3k_auto).
-                    if exists.source == "ng3k_auto" and source == "manual":
-                        exists.source = "manual"
+                    stmt = sqlite_insert(DbWatchlist).values(
+                        call=call, user_callsign=my_call, added=datetime.now(UTC),
+                        note=note, source=source,
+                    )
+                    await s.execute(stmt.on_conflict_do_update(
+                        index_elements=[DbWatchlist.user_callsign, DbWatchlist.call],
+                        set_={"note": func.coalesce(stmt.excluded.note, DbWatchlist.note)},
+                    ))
         except Exception as exc:
             log.warning("watchlist DB persist failed: %s", exc)
 
     async def handle_watchlist_remove(self, call: str) -> None:
         call = call.upper().strip()
+        my_call = self.config.operator.callsign
         self._watchlist_calls.discard(call)
         self._watchlist_sources.pop(call, None)
         self._watchlist_last_alert.pop(call, None)
         try:
             async with session_scope() as s:
-                row = await s.get(DbWatchlist, call)
-                if row is not None:
-                    await s.delete(row)
+                entfernt = await s.execute(delete(DbWatchlist).where(
+                    DbWatchlist.call == call, DbWatchlist.user_callsign == my_call,
+                ).returning(DbWatchlist.id))
+                if entfernt.scalar_one_or_none() is None:
+                    await s.execute(delete(DbWatchlist).where(
+                        DbWatchlist.call == call, DbWatchlist.source == "ng3k_auto",
+                    ))
+                await self._refresh_watchlist_call(s, call)
         except Exception as exc:
             log.warning("watchlist DB delete failed: %s", exc)
+
+    async def _refresh_watchlist_call(self, session, call: str) -> None:
+        from ..db.repository import wunschliste_sichtbar
+
+        my_call = self.config.operator.callsign
+        variants = await self._sibling_callsigns(session, my_call)
+        sources = set((await session.scalars(select(DbWatchlist.source).where(
+            DbWatchlist.call == call, wunschliste_sichtbar(variants),
+        ))).all())
+        if self.config.operator.callsign != my_call:
+            return
+        if sources:
+            self._watchlist_calls.add(call)
+            self._watchlist_sources[call] = "manual" if "manual" in sources else "ng3k_auto"
+        else:
+            self._watchlist_calls.discard(call)
+            self._watchlist_sources.pop(call, None)
+            self._watchlist_last_alert.pop(call, None)
 
     async def _fire_watchlist_alert(self, call: str, decoded) -> None:
         """ntfy-Push wenn ein Watchlist-Call decoded wurde.
@@ -4061,13 +4059,16 @@ class Orchestrator:
             log.info("autopilot: target band %s not configured, skip", target_band)
             return
         target_mode = self._valid_digital_mode(target_mode)
+        target_khz = band_cfg.freq_for_mode(target_mode)
+        if target_khz is None:
+            return
         old_mode = self._valid_digital_mode(self.config.operating.mode)
         self.config.operating.mode = target_mode
         await self._sync_digital_mode_runtime(old_mode, target_mode, reason)
         if old_mode != target_mode:
             self._maybe_persist_runtime_state(force=True)
 
-        target_hz = band_cfg.freq_for_mode(target_mode) * 1000
+        target_hz = target_khz * 1000
         current_hz = self._last_rig.freq_hz if self._last_rig else None
         # Bei einem Moduswechsel den Dial immer setzen, auch wenn der
         # Schnappschuss ihn schon dort sieht: Der kann aelter sein als der
@@ -4114,18 +4115,7 @@ class Orchestrator:
                 reason,
             )
             return
-        # Welches Band sind wir gerade auf? Match per ±100 kHz Toleranz
-        # gegen ALLE Sub-Band-Frequenzen (FT8 + FT4) jedes konfig-Bands.
-        active_band = None
-        current_khz = current_hz / 1000.0
-        for band in self.config.bands:
-            for candidate_khz in (band.freq_for_mode("FT8"),
-                                   band.freq_for_mode("FT4")):
-                if abs(candidate_khz - current_khz) <= 100:
-                    active_band = band
-                    break
-            if active_band is not None:
-                break
+        active_band = self._band_for_rig_freq(current_hz)
         if active_band is None:
             log.info(
                 "ensure_dial_matches_mode (%s): rig auf %.4f MHz matched "
@@ -4135,6 +4125,8 @@ class Orchestrator:
             )
             return
         target_khz = active_band.freq_for_mode(mode)
+        if target_khz is None:
+            return
         target_hz = target_khz * 1000
         if current_hz == target_hz:
             log.debug(
@@ -5014,10 +5006,7 @@ class Orchestrator:
         self._last_rig_hamlib_id = new_hamlib_id
         # Online-integrations: tear down + rebuild
         self._init_integrations()
-        self._starte_logbuch_uploads_falls_noetig()
-        self.starte_eqsl_loop_falls_noetig("config hot-reload")
-        self.starte_lotw_loop_falls_noetig("config hot-reload")
-        self.starte_qsl_inbox_loop_falls_noetig("config hot-reload")
+        self._reconcile_logbook_tasks("config hot-reload")
         log.info(
             "config hot-reloaded: callsign=%s antenna=%s",
             self.state_machine.ctx.callsign, self._active_antenna,
@@ -6122,9 +6111,10 @@ class Orchestrator:
         cfg = next((b for b in self.config.bands if b.name == band), None)
         if cfg is None:
             return None
-        lage = modus_meldungen(
-            self._psk_grossfeld_zeilen, cfg.freq_for_mode("FT8"), cfg.freq_for_mode("FT4"),
-        )
+        ft4_khz = cfg.freq_for_mode("FT4")
+        if ft4_khz is None:
+            return None
+        lage = modus_meldungen(self._psk_grossfeld_zeilen, cfg.freq_khz, ft4_khz)
         if lage is None or lage.ft8 < self._PSK_AKTIVITAET_MIN_SPOTS:
             return None
         return lage
@@ -6548,9 +6538,16 @@ class Orchestrator:
             return None
 
         candidates: list[AutopilotDecision] = []
+        active_modes: list[str] = []
         for band in bands:
-            mode, reason = self._autopilot_mode_for_band(band, modes, stats_map)
-            if band != active_band and "FT8" in modes and mode != "FT8":
+            cfg = self._band_config_by_name(band)
+            band_modes = [m for m in modes if cfg is not None and cfg.freq_for_mode(m) is not None]
+            if not band_modes:
+                continue
+            if band == active_band:
+                active_modes = band_modes
+            mode, reason = self._autopilot_mode_for_band(band, band_modes, stats_map)
+            if band != active_band and "FT8" in band_modes and mode != "FT8":
                 # Ein Band, auf dem das Rig nicht steht, wird auf der
                 # FT8-Zeile bewertet und in FT8 angefahren. Nur dort steht die
                 # PSK-Schaetzung; die FT4-Zeile ist fuer ein fremdes Band
@@ -6561,7 +6558,7 @@ class Orchestrator:
                 mode, reason = "FT8", "other band: start in FT8"
             stats = stats_map.get((band, mode), AutopilotStats(band=band, mode=mode))
             score = self._autopilot_combo_score(stats)
-            band_stats = self._autopilot_band_stats_label(band, modes, stats_map)
+            band_stats = self._autopilot_band_stats_label(band, band_modes, stats_map)
             candidates.append(
                 AutopilotDecision(
                     band=band,
@@ -6572,13 +6569,12 @@ class Orchestrator:
                     score=score,
                 )
             )
+        if not candidates:
+            return None
         best = max(candidates, key=lambda c: c.score)
         current_mode = self._valid_digital_mode(current_mode)
 
-        current_allowed = (
-            active_band in bands
-            and current_mode in modes
-        )
+        current_allowed = current_mode in active_modes
         if not current_allowed:
             return best
 
@@ -6590,7 +6586,7 @@ class Orchestrator:
         current_score = self._autopilot_combo_score(current_stats)
         current_decodes = max(
             stats_map.get((active_band, mode), AutopilotStats(active_band, mode)).decodes
-            for mode in modes
+            for mode in active_modes
         )
 
         if best.band == active_band and best.mode == current_mode:
@@ -9457,12 +9453,15 @@ class Orchestrator:
             if actual_hz is not None and self.config.bands:
                 band = self._band_for_rig_freq(actual_hz)
                 if band is not None:
+                    await self._bandwechsel_pruefen(band.name, "rig_poll")
+                expected_khz = band.freq_for_mode(self.config.operating.mode) if band else None
+                if band is not None and expected_khz is not None:
                     # Sebastian-Bugfix v0.4.3: Tamper-Check muss die
                     # mode-passende Sub-Band-Freq als expected nehmen,
                     # nicht starr freq_khz (FT8-Default). Sonst feuert
                     # nach unserem eigenen FT4-Mode-Switch der Push
                     # "Frequenz wurde verstellt".
-                    expected_hz = band.freq_for_mode(self.config.operating.mode) * 1000
+                    expected_hz = expected_khz * 1000
                     delta_hz = actual_hz - expected_hz
                     # Nach "Stop" keine Frequenzmeldung — erst NACH der
                     # Reconciliation pruefen, die soll auch gestoppt laufen.
@@ -10974,7 +10973,9 @@ class Orchestrator:
         dials: set[int] = set()
         for b in self.config.bands:
             for mode in ("FT8", "FT4"):
-                dials.add(b.freq_for_mode(mode) * 1000)
+                khz = b.freq_for_mode(mode)
+                if khz is not None:
+                    dials.add(khz * 1000)
         return dials
 
     def _dial_on_configured_freq(self, rig: RigSnapshot | None = None) -> bool | None:
@@ -10995,25 +10996,13 @@ class Orchestrator:
             return None
         tol = self.config.operating.dial_tolerance_hz
         mode = self._valid_digital_mode(self.config.operating.mode)
-        soll = {b.freq_for_mode(mode) * 1000 for b in self.config.bands}
-        return any(abs(hz - d) <= tol for d in soll)
+        band = self._band_for_rig_freq(hz)
+        khz = band.freq_for_mode(mode) if band else None
+        return khz is not None and abs(hz - khz * 1000) <= tol
 
-    def _band_for_rig_freq(self, hz: int):
-        """Welcher konfigurierte BandConfig deckt diese On-Air-Frequenz ab?
-
-        Nutzt den bandplan-Util (verlässt sich auf IARU-Bandgrenzen, nicht
-        auf die exakte FT8-Frequenz) und matcht den Namen gegen unsere
-        konfigurierten Bänder. Liefert None wenn das Band nicht in der
-        Config steht (z.B. Dad ist nach 40m gewechselt, hatten wir aber
-        nie konfiguriert).
-        """
-        name = _band_from_freq_hz(hz)
-        if name is None:
-            return None
-        for b in self.config.bands:
-            if b.name == name:
-                return b
-        return None
+    def _band_for_rig_freq(self, hz: int | None):
+        """Find the configured band by the physical frequency limits."""
+        return self._band_config_by_name(_band_from_freq_hz(hz)) if hz is not None else None
 
     def _antenna_covers_current_band(self, rig: RigSnapshot | None = None) -> bool:
         """Resolve current rig freq to a band name, then check the
@@ -11139,6 +11128,7 @@ class Orchestrator:
         if not payload.get("_aufgeschoben"):
             self._tx_aufgeschoben_nr += 1
         stop_nr = self._stop_nr
+        tx_nr = self._tx_aufgeschoben_nr
         config = self.config
         operator = config.active_callsign
         mode = config.operating.mode
@@ -11149,6 +11139,7 @@ class Orchestrator:
 
             return (
                 self._entscheidung_aktuell(stop_nr)
+                and self._tx_aufgeschoben_nr == tx_nr
                 and self.config is config
                 and self.config.active_callsign == operator
                 and self.config.operating.mode == mode
@@ -11275,7 +11266,11 @@ class Orchestrator:
             if not auftrag_gueltig() or rig is None or rig.ptt:
                 return
             hw = self._hardware_snapshot(rig, self._hardware_state.cpu_temp_c)
-            if not self.state_machine._check_guards(hw):
+            async with self._tx_entscheidung_lock:
+                if not auftrag_gueltig():
+                    return
+                freigegeben = self.state_machine._check_guards(hw)
+            if not freigegeben:
                 await self._do_stop_tx({})
                 return
             if rig.freq_hz != erwartete_freq:
@@ -12365,42 +12360,13 @@ class Orchestrator:
         db = get_db_path()
         return (db.parent / "unlogged_qsos.jsonl") if db is not None else None
 
-    @staticmethod
-    def _qso_to_jsonable(kwargs: dict) -> dict:
-        out: dict = {}
-        for k, v in kwargs.items():
-            out[k] = v.isoformat() if isinstance(v, datetime) else v
-        return out
-
-    @staticmethod
-    def _qso_from_jsonable(rec: dict) -> dict:
-        out = dict(rec)
-        for k in ("qso_start", "qso_end"):
-            if isinstance(out.get(k), str):
-                try:
-                    out[k] = datetime.fromisoformat(out[k])
-                except ValueError:
-                    pass
-        return out
-
     async def _spill_qso(self, qso_kwargs: dict) -> None:
         """Append-only Sicherung eines nicht-loggbaren QSO + lauter Alarm."""
         path = self._spill_path()
         call = qso_kwargs.get("call")
         if path is not None:
             try:
-                line = json.dumps(self._qso_to_jsonable(qso_kwargs)).encode("utf-8")
-                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a+b") as fh:
-                    os.fchmod(fh.fileno(), 0o600)
-                    # Eine beim Stromausfall abgebrochene Zeile abtrennen.
-                    if fh.seek(0, os.SEEK_END):
-                        fh.seek(-1, os.SEEK_END)
-                        if fh.read(1) != b"\n":
-                            fh.write(b"\n")
-                    fh.write(line + b"\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                await asyncio.to_thread(qso_spool.append, path, qso_kwargs)
             except Exception as exc:  # noqa: BLE001 — letzter Strohhalm
                 log.error("QSO-SPILL fehlgeschlagen (%s) — QSO %s droht VERLOREN: %r",
                           exc, call, qso_kwargs)
@@ -12416,52 +12382,13 @@ class Orchestrator:
                 pass
 
     async def _drain_spilled_qsos(self) -> None:
-        """Nachtragen, bis alle bestaetigten Zeilen sicher in SQLite stehen."""
         path = self._spill_path()
         if path is None or not self.db_enabled:
             return
         async with self._qso_spill_drain_lock:
-            try:
-                snapshot = path.read_bytes()
-            except FileNotFoundError:
-                return
-            remaining: list[bytes] = []
-            drained = 0
-            for line in snapshot.splitlines(keepends=True):
-                if not line.strip():
-                    continue
-                try:
-                    rec = json.loads(line)
-                    if not isinstance(rec, dict):
-                        raise ValueError("QSO record must be an object")
-                    kwargs = self._qso_from_jsonable(rec)
-                    async with session_scope() as session:
-                        inserted = await repository.replay_spilled_qso(session, **kwargs)
-                    drained += int(inserted)
-                except Exception:
-                    # Auch eine beschaedigte Zeile behalten. Sie kann noch
-                    # genug Informationen fuer eine manuelle Rettung enthalten.
-                    remaining.append(line)
-
-            # Zwischen Snapshot und letztem Commit darf _spill_qso weiter
-            # anhaengen. Ab dem erneuten Lesen bis zur Ablage gibt es kein
-            # await, daher ist der Vergleich mit dem anhaengenden Ende atomar
-            # gegenueber den Schreibern dieses Prozesses.
-            aktuell = path.read_bytes()
-            if not aktuell.startswith(snapshot):
-                log.warning("QSO-Notdatei wurde waehrend des Nachtrags von aussen geaendert")
-                return
-            offen = b"".join(remaining) + aktuell[len(snapshot):]
-            if not offen.strip():
-                path.unlink()
-            elif offen != aktuell:
-                from ..util.atomicfile import atomic_write_with_backup
-
-                atomic_write_with_backup(path, offen)
-            if drained:
-                log.info("QSO-Spill: %d QSO(s) nachgetragen", drained)
-                if self._zentrale is not None:
-                    self._zentrale.neues_qso()
+            recovered = await qso_spool.replay(path)
+        if recovered and self._zentrale is not None:
+            self._zentrale.neues_qso()
 
     # ------------------------------------------------------------------ v0.15.0 reputation
     # Bail-Reason → Score-Delta. picked_another zaehlt NICHT (das ist
@@ -12845,10 +12772,10 @@ class Orchestrator:
                     await s.delete(row)
                     if was_auto:
                         # Watchlist-Eintrag auch entfernen
-                        wl_row = await s.get(DbWatchlist, call)
-                        if wl_row is not None:
-                            await s.delete(wl_row)
-                        self._watchlist_calls.discard(call)
+                        await s.execute(delete(DbWatchlist).where(
+                            DbWatchlist.call == call, DbWatchlist.source == "ng3k_auto",
+                        ))
+                        await self._refresh_watchlist_call(s, call)
         except Exception as exc:
             log.warning("dxpedition remove DB failed: %s", exc)
 
@@ -12953,18 +12880,11 @@ class Orchestrator:
                         # Auto-add zur Watchlist wenn aktiv
                         active = sd <= now <= ed
                         if active and not row.auto_added_to_watchlist:
-                            norm_call = row.call.upper()
-                            self._watchlist_calls.add(norm_call)
-                            self._watchlist_sources[norm_call] = "ng3k_auto"
-                            wl_row = await s.get(DbWatchlist, row.call)
-                            if wl_row is None:
-                                s.add(DbWatchlist(
-                                    call=row.call,
-                                    user_callsign=row.user_callsign,
-                                    added=now,
-                                    note=f"DXpedition (auto): {row.note or ''}".strip(),
-                                    source="ng3k_auto",
-                                ))
+                            await s.execute(sqlite_insert(DbWatchlist).values(
+                                call=row.call, added=now, source="ng3k_auto",
+                                note=f"DXpedition (auto): {row.note or ''}".strip(),
+                            ).on_conflict_do_nothing())
+                            await self._refresh_watchlist_call(s, row.call)
                             row.auto_added_to_watchlist = True
                             log.info(
                                 "DXpedition QRV: %s in Watchlist (%s–%s)",
@@ -12972,10 +12892,10 @@ class Orchestrator:
                             )
                         # Auto-remove wenn vorbei
                         if not active and row.auto_added_to_watchlist and now > ed:
-                            self._watchlist_calls.discard(row.call.upper())
-                            wl_row = await s.get(DbWatchlist, row.call)
-                            if wl_row is not None:
-                                await s.delete(wl_row)
+                            await s.execute(delete(DbWatchlist).where(
+                                DbWatchlist.call == row.call, DbWatchlist.source == "ng3k_auto",
+                            ))
+                            await self._refresh_watchlist_call(s, row.call)
                             row.auto_added_to_watchlist = False
                             log.info(
                                 "DXpedition vorbei: %s aus Watchlist entfernt",

@@ -189,6 +189,34 @@ def test_f7_adif_dateiname_sagt_was_drin_ist(db) -> None:
     assert "W1AW" in r.text and "EA5KB" in r.text
 
 
+def test_adx_exportroute_erhaelt_unicode_und_ft4(db) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+    from xml.etree.ElementTree import fromstring
+
+    from ft8_appliance.db import session_scope
+    from ft8_appliance.db.models import Qso
+
+    async def seed():
+        async with session_scope() as session:
+            ts = datetime.now(UTC)
+            session.add(Qso(call="W1AW", band="20m", mode="FT4", freq_hz=14080000,
+                            qso_start=ts, qso_end=ts, user_callsign="DO3XR", my_grid="JN58BH",
+                            station_callsign="9A/DO3XR", notes="Grüße & 再见"))
+
+    asyncio.run(seed())
+    result = _client("DO3XR").get("/api/log/adif?operator=DO3XR&format=adx")
+    assert result.status_code == 200
+    assert result.headers["content-type"] == "application/xml"
+    assert 'filename="do3xr_ft8.adx"' in result.headers["content-disposition"]
+    record = fromstring(result.content).find("./RECORDS/RECORD")
+    assert record is not None
+    assert record.findtext("MODE") == "MFSK"
+    assert record.findtext("SUBMODE") == "FT4"
+    assert record.findtext("COMMENT_INTL") == "Grüße & 再见"
+    assert record.findtext("STATION_CALLSIGN") == "9A/DO3XR"
+
+
 def test_f7_adif_dateiname_ohne_pfadzeichen(db) -> None:
     r = _client().get("/api/log/adif", params={"operator": '9a/dk9xr"x'})
     assert 'filename="9a_dk9xr_x_ft8.adif"' in r.headers["content-disposition"]

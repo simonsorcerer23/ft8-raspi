@@ -134,7 +134,7 @@
         <line x1={PAD_L} x2={W - PAD_R} y1={ty} y2={ty}
               stroke="#ef4444" stroke-width="0.2" stroke-dasharray="0.8,0.4" />
         <text x={W - PAD_R - 0.5} y={ty - 0.5} text-anchor="end"
-              font-size="1.8" fill="#ef4444">Limit {threshold}</text>
+              font-size="1.8" fill="#ef4444">{t('swr.threshold', { value: threshold })}</text>
       {/if}
       <!-- Linie -->
       <path d={path} stroke="#60a5fa" stroke-width="0.3" fill="none" />
@@ -155,8 +155,8 @@
       </div>
     {/if}
     <div class="legend">
-      <span class="dot blue"></span> SWR-avg pro QSO
-      <span class="dash"></span> Grenzwert {threshold}
+      <span class="dot blue"></span> {t('swr.qso_avg')}
+      <span class="dash"></span> {t('swr.threshold', { value: threshold })}
       · {data.length} QSO{data.length === 1 ? '' : 's'}
     </div>
   {/if}

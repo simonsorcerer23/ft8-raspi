@@ -214,20 +214,18 @@ def test_jeder_konfigurationsweg_wirft_den_loop_an() -> None:
     assert quelle.count("self._spawn(self._eqsl_drain_loop()") == 1, \
         "nur die Startfunktion selbst darf den Loop spawnen"
 
-    baum = ast.parse(quelle)
-    rufer = set()
-    for knoten in ast.walk(baum):
-        if not isinstance(knoten, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for inner in ast.walk(knoten):
-            if (isinstance(inner, ast.Call)
-                    and isinstance(inner.func, ast.Attribute)
-                    and inner.func.attr == "starte_eqsl_loop_falls_noetig"):
-                rufer.add(knoten.name)
-    assert "reload_active_operator_integrations" in rufer, \
-        f"der PATCH-Weg wirft den Loop nicht an: {sorted(rufer)}"
-    assert "on_config_changed" in rufer, sorted(rufer)
-    assert len(rufer) == 3, f"erwartet Start, YAML-PUT, Operator-PATCH: {sorted(rufer)}"
+    def rufer(methode: str) -> set[str]:
+        return {
+            knoten.name for knoten in ast.walk(ast.parse(quelle))
+            if isinstance(knoten, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(isinstance(i, ast.Call) and isinstance(i.func, ast.Attribute)
+                    and i.func.attr == methode for i in ast.walk(knoten))
+        }
+
+    assert rufer("starte_eqsl_loop_falls_noetig") == {"_reconcile_logbook_tasks"}
+    assert rufer("_reconcile_logbook_tasks") == {
+        "start", "on_config_changed", "reload_active_operator_integrations", "_switch_operator_locked",
+    }
 
 
 @pytest.mark.asyncio

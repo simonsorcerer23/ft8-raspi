@@ -131,7 +131,7 @@ def preserve_secrets(raw: dict, current: AppConfig) -> dict:
 
     Mutiert ``raw`` in-place und gibt es zurueck.
     """
-    cur = current.model_dump()
+    cur = current.model_dump(exclude={"operator"})
 
     # --- 1. Operatoren autoritativ aus der laufenden Config ---------------
     posted_op = raw.get("operator") or {}
@@ -158,6 +158,8 @@ def preserve_secrets(raw: dict, current: AppConfig) -> dict:
         raw["operators"] = [op.model_dump() for op in ops]
         if active:
             raw["active_callsign"] = active
+    elif posted_op:
+        raw["operator"] = posted_op
 
     # --- 2. WLAN bewahren --------------------------------------------------
     cur_net = cur.get("network") or {}
@@ -280,15 +282,30 @@ async def save_config(
                                          get_current_path)
 
 
-async def _save_config_locked(req, orch, yaml, set_config_for_tests, get_current_path):
+@router.post("/config/preview", response_model=AppConfig)
+async def preview_config(
+    req: SaveConfigRequest,
+    orch: Orchestrator = Depends(get_orchestrator),
+) -> AppConfig:
+    """Validate the editor draft without applying or persisting it."""
+    return _redact_secrets(_parse_config(req.yaml_text, orch.config))
+
+
+def _parse_config(yaml_text: str, running: AppConfig) -> AppConfig:
+    import yaml
+
     try:
-        raw = yaml.safe_load(req.yaml_text) or {}
+        raw = yaml.safe_load(yaml_text)
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError("configuration must be a mapping")
         # DATENSCHUTZ-GUARD: Operatoren, Credentials, WLAN-Liste + Integra-
         # tions-Secrets NIE aus dem geposteten YAML verlieren — sie kommen
         # autoritativ aus der laufenden Config (Incident 2026-05-30).
-        raw = preserve_secrets(raw, orch.config)
-        raw = auf_laufende_legen(raw, orch.config)
-        cfg = AppConfig.model_validate(raw)
+        raw = preserve_secrets(raw, running)
+        raw = auf_laufende_legen(raw, running)
+        return AppConfig.model_validate(raw)
     except ValidationError as exc:
         # Ohne die Eingabewerte: pydantic haengt sonst den beanstandeten
         # Wert an, und das war hier auch schon das Ende eines Tokens.
@@ -299,6 +316,9 @@ async def _save_config_locked(req, orch, yaml, set_config_for_tests, get_current
         raise HTTPException(status_code=400, detail=f"invalid config: {fehler}")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"invalid config: {type(exc).__name__}")
+
+async def _save_config_locked(req, orch, yaml, set_config_for_tests, get_current_path):
+    cfg = _parse_config(req.yaml_text, orch.config)
 
     # Persist before we swap the in-memory cache: if the disk write
     # fails we want to abort cleanly rather than leave the running

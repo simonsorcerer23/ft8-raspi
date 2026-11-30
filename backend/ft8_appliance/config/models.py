@@ -282,13 +282,14 @@ class BandConfig(BaseModel):
     # (= FT8-Dial). Wenn der Pi auf FT4 geschaltet ist und das Band einen
     # ft4-Wert hat, springt das Rig automatisch auf diese Frequenz.
     freq_khz_ft4: int | None = Field(default=None, ge=1_800, le=440_000)
+    ft4_enabled: bool = True
     # Alt-Feld (Migrations-Kompat): wurde in alten Configs gepflegt,
     # ist heute deprecated. Wird ignoriert, BandConfig braucht keine
     # Antennen-Zuordnung mehr. Lass null/auto-stripped damit alte
     # YAMLs nicht durchfallen.
     antenna: str | None = None
 
-    def freq_for_mode(self, mode: str) -> int:
+    def freq_for_mode(self, mode: str) -> int | None:
         """Liefert die korrekte Dial-Freq je nach Mode.
 
         Sebastian-Audit v0.4.2: FT4 hat pro Band eigene Sub-Bänder.
@@ -299,6 +300,8 @@ class BandConfig(BaseModel):
         Fuer Mode='FT8' immer ``freq_khz``.
         """
         if mode == "FT4":
+            if not self.ft4_enabled:
+                return None
             if self.freq_khz_ft4 is not None:
                 return self.freq_khz_ft4
             default_ft4 = FT4_DEFAULT_DIALS.get(self.name)
@@ -1642,6 +1645,15 @@ class AppConfig(BaseModel):
             self.active_callsign = self.operators[0].callsign
         return self
 
+    @model_validator(mode="after")
+    def _validate_ab_budget(self) -> "AppConfig":
+        from ..analyse.messplan import MAX_GLEICHZEITIGE_AB, laufende_ab
+
+        tests = laufende_ab(self)
+        if len(tests) > MAX_GLEICHZEITIGE_AB:
+            raise ValueError("too many simultaneous A/B tests (" + ", ".join(tests) + ")")
+        return self
+
     # ------------------------------------------------------------------ helpers
     def antenna_for(self, band_name: str) -> AntennaConfig | None:
         """Erste Antenne deren bands-Liste dieses Band enthält.
@@ -1723,7 +1735,8 @@ class AppConfig(BaseModel):
         # Dial mitgeben: auf 160m haengt der Cap vom Segment ab (Audit C1).
         band_cfg = next((b for b in self.bands if b.name == band_name), None)
         freq_khz = (
-            float(band_cfg.freq_for_mode(self.operating.mode)) if band_cfg else None
+            (band_cfg.freq_for_mode(self.operating.mode) or band_cfg.freq_khz)
+            if band_cfg else None
         )
         license_cap = max_power_for(op.license_class, band_name, freq_khz)
         if license_cap is None:

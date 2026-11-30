@@ -391,17 +391,18 @@ async def test_meldung_kommt_nur_einmal(monkeypatch) -> None:
 def test_alle_konfigurationswege_werfen_den_loop_an() -> None:
     quelle = (WURZEL / "ft8_appliance" / "runtime" / "orchestrator.py").read_text()
     assert quelle.count("self._spawn(self._lotw_drain_loop()") == 1
-    rufer = set()
-    for knoten in ast.walk(ast.parse(quelle)):
-        if not isinstance(knoten, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for inner in ast.walk(knoten):
-            if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
-                    and inner.func.attr == "starte_lotw_loop_falls_noetig"):
-                rufer.add(knoten.name)
-    assert "reload_active_operator_integrations" in rufer, sorted(rufer)
-    assert "on_config_changed" in rufer, sorted(rufer)
-    assert len(rufer) == 3, sorted(rufer)
+    def rufer(methode: str) -> set[str]:
+        return {
+            knoten.name for knoten in ast.walk(ast.parse(quelle))
+            if isinstance(knoten, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(isinstance(i, ast.Call) and isinstance(i.func, ast.Attribute)
+                    and i.func.attr == methode for i in ast.walk(knoten))
+        }
+
+    assert rufer("starte_lotw_loop_falls_noetig") == {"_reconcile_logbook_tasks"}
+    assert rufer("_reconcile_logbook_tasks") == {
+        "start", "on_config_changed", "reload_active_operator_integrations", "_switch_operator_locked",
+    }
 
 
 def test_zertifikatspasswort_verlaesst_die_api_nie() -> None:

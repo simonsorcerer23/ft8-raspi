@@ -331,8 +331,13 @@ async def get_watchlist(
                 .order_by(desc(Watchlist.added))
             )).scalars()
         )
+    visible: dict[str, Watchlist] = {}
+    for row in rows:
+        current = visible.get(row.call)
+        if current is None or (current.source == "ng3k_auto" and row.source == "manual"):
+            visible[row.call] = row
     return WatchlistResponse(
-        entries=[WatchlistEntry.model_validate(r, from_attributes=True) for r in rows]
+        entries=[WatchlistEntry.model_validate(r, from_attributes=True) for r in visible.values()]
     )
 
 

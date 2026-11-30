@@ -39,3 +39,10 @@ def test_user_explicit_overrides_default() -> None:
     # 15m default is 21140, user setzt 21145
     b = BandConfig(name="15m", freq_khz=21074, freq_khz_ft4=21145)
     assert b.freq_for_mode("FT4") == 21145
+
+
+def test_ft4_kann_auch_auf_einem_standardband_abgeschaltet_werden() -> None:
+    off = BandConfig(name="20m", freq_khz=14074, freq_khz_ft4=14083, ft4_enabled=False)
+    assert off.freq_for_mode("FT4") is None
+    assert off.freq_for_mode("FT8") == 14074
+    assert off.model_copy(update={"ft4_enabled": True}).freq_for_mode("FT4") == 14083

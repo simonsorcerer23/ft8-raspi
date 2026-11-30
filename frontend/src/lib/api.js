@@ -110,10 +110,12 @@ async function blobUrl(pathOrUrl) {
   return URL.createObjectURL(await r.blob());
 }
 
-function adifPath(operator) {
-  return operator
-    ? `/log/adif?operator=${encodeURIComponent(operator)}`
-    : '/log/adif';
+function adifPath(operator, format = 'adi') {
+  const query = new URLSearchParams();
+  if (operator) query.set('operator', operator);
+  if (format !== 'adi') query.set('format', format);
+  const suffix = query.toString();
+  return suffix ? `/log/adif?${suffix}` : '/log/adif';
 }
 
 export const api = {
@@ -191,6 +193,7 @@ export const api = {
   decodes:      (opts)   => request('/decodes', { query: opts }),
   map:          (opts)   => request('/map',     { query: opts }),
   config:       ()       => request('/config'),
+  previewConfig: (yaml_text) => request('/config/preview', { method: 'POST', body: { yaml_text } }),
   saveConfig:   (yaml_text) => request('/config', { method: 'PUT', body: { yaml_text } }),
   detectRig:    ()       => request('/rig/detect'),
 
@@ -223,8 +226,8 @@ export const api = {
   bandSuggestions: ()    => request('/stats/band-suggestions'),
   bestTime:     (band)   => request(`/stats/best-time/${encodeURIComponent(band)}`),
   callsignInfo: (call)   => request(`/callsign/${encodeURIComponent(call)}`),
-  adifUrl:      (operator) => `/api${adifPath(operator)}`,
-  downloadAdif: (operator, filename) => download(adifPath(operator), filename),
+  adifUrl:      (operator, format) => `/api${adifPath(operator, format)}`,
+  downloadAdif: (operator, filename, format) => download(adifPath(operator, format), filename),
   clublogManualStatus: (operator) =>
                     request('/log/clublog-manual/status', { query: { operator } }),
   clublogManualCreateExport: (operator) =>

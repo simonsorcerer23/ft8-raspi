@@ -126,11 +126,15 @@
       manualBusy = false;
     }
   }
-  async function downloadActiveExport(event) {
+  async function downloadActiveExport(event, format = 'adi') {
     event?.preventDefault();
     try {
       // Kein Dateiname von hier: den vergibt der Server (Content-Disposition).
-      await api.downloadAdif(activeCall);
+      if (format === 'adx') {
+        await api.downloadAdif(activeCall, undefined, 'adx');
+      } else {
+        await api.downloadAdif(activeCall);
+      }
       exportError = null;
     } catch (e) {
       exportError = e.message;
@@ -168,6 +172,10 @@
     <h2>{t('log.title')}</h2>
     <a class="export" href={exportUrl} download onclick={downloadActiveExport}>
       {t('log.adif_export', { who: activeCall ?? t('log.adif_all') })}
+    </a>
+    <a class="export" href={api.adifUrl(activeCall, 'adx')} download
+       onclick={event => downloadActiveExport(event, 'adx')}>
+      {t('log.adx_export', { who: activeCall ?? t('log.adif_all') })}
     </a>
   </div>
   {#if exportError}<p class="manual-error">{exportError}</p>{/if}
@@ -324,7 +332,7 @@
     <div class="pager">
       <button onclick={() => logStore.setPage(1)}                disabled={logStore.page === 1}>«</button>
       <button onclick={() => logStore.setPage(logStore.page - 1)} disabled={logStore.page === 1}>‹</button>
-      <span>Seite {logStore.page} / {totalPages}</span>
+      <span>{t('log.page_count', { page: logStore.page, total: totalPages })}</span>
       <button onclick={() => logStore.setPage(logStore.page + 1)} disabled={logStore.page >= totalPages}>›</button>
       <button onclick={() => logStore.setPage(totalPages)}       disabled={logStore.page >= totalPages}>»</button>
     </div>

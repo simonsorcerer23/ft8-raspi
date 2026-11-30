@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from .models import Base
+from .models import Base, Blacklist, Watchlist
 
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
@@ -167,6 +167,7 @@ async def create_all(default_user_callsign: str | None = None) -> None:
         await _migrate_mf_columns(conn)
         await _migrate_dxped_source_column(conn)
         await _migrate_watchlist_source_column(conn)
+        await _migrate_call_lists(conn)
         await _migrate_clublog_columns(conn)
         await _migrate_eqsl_columns(conn)
         await _migrate_pick_candidate_columns(conn)
@@ -441,6 +442,30 @@ async def _migrate_watchlist_source_column(conn) -> None:
         await conn.exec_driver_sql(
             "UPDATE watchlist SET source='manual' WHERE source IS NULL"
         )
+
+
+async def _migrate_call_lists(conn) -> None:
+    """Replace the old unique callsign with per-operator rows."""
+    for model, columns in (
+        (Blacklist, "call, user_callsign, added, reason"),
+        (Watchlist, "call, user_callsign, added, note, last_alert_at, source"),
+    ):
+        table = model.__tablename__
+        before = (await conn.exec_driver_sql(f"PRAGMA table_info({table})")).all()
+        if any(column[1] == "id" for column in before):
+            continue
+        async with conn.begin_nested():
+            old = f"{table}_old"
+            await conn.exec_driver_sql(f"ALTER TABLE {table} RENAME TO {old}")
+            # Index names are database-wide and the old table still holds them.
+            await conn.exec_driver_sql(f"DROP INDEX IF EXISTS ix_{table}_user_callsign")
+            await conn.run_sync(Base.metadata.tables[table].create)
+            source = columns
+            if model is Watchlist:
+                source = ("call, CASE WHEN source = 'ng3k_auto' THEN NULL ELSE user_callsign END, "
+                          "added, note, last_alert_at, COALESCE(source, 'manual')")
+            await conn.exec_driver_sql(f"INSERT INTO {table} ({columns}) SELECT {source} FROM {old}")
+            await conn.exec_driver_sql(f"DROP TABLE {old}")
 
 
 async def _migrate_dxped_source_column(conn) -> None:

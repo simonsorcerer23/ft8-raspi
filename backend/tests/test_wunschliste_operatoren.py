@@ -63,3 +63,36 @@ async def test_oberflaeche_zeigt_dieselbe_liste_wie_der_picker() -> None:
     orch = SimpleNamespace(config=SimpleNamespace(operator=SimpleNamespace(callsign="DK9XR")))
     antwort = await get_watchlist(orch=orch)
     assert {e.call for e in antwort.entries} == {"V51WH", "KH8WW", "9N", "OH3OJ"}
+
+
+@pytest.mark.asyncio
+async def test_alte_rufzeichenlisten_migrieren_und_trennen_operatoren() -> None:
+    from ft8_appliance.db.session import create_all
+
+    engine = init_engine(None)
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql(
+            "CREATE TABLE blacklist (call TEXT PRIMARY KEY, user_callsign TEXT, "
+            "added DATETIME NOT NULL, reason TEXT)"
+        )
+        await conn.exec_driver_sql(
+            "CREATE TABLE watchlist (call TEXT PRIMARY KEY, user_callsign TEXT, "
+            "added DATETIME NOT NULL, note TEXT, last_alert_at DATETIME, source TEXT)"
+        )
+        await conn.exec_driver_sql(
+            "INSERT INTO blacklist VALUES ('W1AW', 'DK9XR', '2026-11-30 00:00:00', 'one')"
+        )
+        await conn.exec_driver_sql(
+            "INSERT INTO watchlist VALUES ('W1AW', 'DK9XR', '2026-11-30 00:00:00', 'DX', NULL, 'ng3k_auto')"
+        )
+    await create_all("DK9XR")
+    await create_all("DK9XR")
+    async with session_scope() as s:
+        jetzt = datetime.now(UTC)
+        s.add(m.Blacklist(call="W1AW", user_callsign="DO3XR", added=jetzt, reason="two"))
+        s.add(m.Watchlist(call="W1AW", user_callsign="DO3XR", added=jetzt, source="manual"))
+    async with session_scope() as s:
+        black = set((await s.execute(select(m.Blacklist.user_callsign, m.Blacklist.reason))).all())
+        watch = set((await s.execute(select(m.Watchlist.user_callsign, m.Watchlist.source))).all())
+    assert black == {("DK9XR", "one"), ("DO3XR", "two")}
+    assert watch == {(None, "ng3k_auto"), ("DO3XR", "manual")}

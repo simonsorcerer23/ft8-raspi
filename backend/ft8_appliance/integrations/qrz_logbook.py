@@ -20,7 +20,7 @@ from urllib.parse import unquote_plus, urlencode
 
 import httpx
 
-from ..util.adif import adif_mode
+from ..util.adif import adi_field, adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -63,11 +63,7 @@ def _qso_to_adif(qso: Qso, my_call: str) -> str:
     anyway but make debug logs noisy.
     """
 
-    def fld(name: str, value: object) -> str:
-        if value is None:
-            return ""
-        s = str(value)
-        return f"<{name}:{len(s)}>{s}"
+    fld = adi_field
 
     # QRZ requires both date and time in their own fields.
     start: datetime = qso.qso_start

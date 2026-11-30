@@ -29,8 +29,13 @@ Status:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..config.models import AppConfig
 
 STATUS = ("laufend", "dauerhaft", "entschieden", "ohne_auswertung")
 
@@ -50,6 +55,7 @@ class Messung:
     ergebnis: str = ""               # bei "entschieden": womit beantwortet
     quelle: str = ""                 # wo die Frage urspruenglich festgehalten ist
     schalter: tuple[str, ...] = field(default=())
+    ab_wenn: Callable[[AppConfig], bool] | None = None
 
     def faellig(self, heute: date | None = None) -> bool:
         if self.status != "laufend" or self.lesen_ab is None:
@@ -81,6 +87,17 @@ _GATE_STUFEN = "Jede Gate-Stufe einzeln"
 # Zeit noch einmal. Am 17.09. liefen drei A/B nebeneinander; zwei davon
 # endeten nach zwei Wochen mit "Rauschen", weil keiner genug Zeit bekam.
 MAX_GLEICHZEITIGE_AB = 2
+
+def _psk_bandwechsel_aktiv(cfg: AppConfig) -> bool:
+    op = cfg.operating
+    if not op.autopilot_enabled or not op.autopilot_psk_aktivitaet:
+        return False
+    bands = {band.name for band in cfg.bands} & set(op.autopilot_allowed_bands)
+    if not cfg.antennas:
+        return len(bands) > 1
+    return any(a.auto_band_switch and len(bands.intersection(a.bands)) > 1
+               for a in cfg.antennas)
+
 
 MESSPLAN: tuple[Messung, ...] = (
     # ------------------------------------------------------------ laufend
@@ -358,6 +375,8 @@ MESSPLAN: tuple[Messung, ...] = (
                "schlechter' war damit immer erfuellt, ob die Schaetzung hilft oder nicht. "
                "Bis dahin gab es keinen einzigen Wechsel. Solange es kein Nachtband gibt, "
                "kommen Entscheidungen nur zwischen 15 und 10 m zustande, also selten.",
+        schalter=("autopilot_psk_aktivitaet",),
+        ab_wenn=_psk_bandwechsel_aktiv,
     ),
     Messung(
         "rotor_nachfuehrung", "laufend",
@@ -380,6 +399,8 @@ MESSPLAN: tuple[Messung, ...] = (
                "Asien bei 30-60 Grad, ab Mittag Nordamerika bei 300 Grad. Der "
                "Lesetermin ist geschaetzt: Das ERC-Interface fuer den RC5B-3 ist "
                "noch nicht eingebaut.",
+        schalter=("rotor.enabled",),
+        ab_wenn=lambda cfg: cfg.rotor.enabled and not cfg.rotor.trockenlauf,
     ),
     Messung(
         "ft4_probe_psk", "laufend",
@@ -601,6 +622,7 @@ MESSPLAN: tuple[Messung, ...] = (
                "Rufer mit gelernter Paritaet (behoben in v0.196.0). Die alte Messung "
                "hat also den Fehler gemessen, nicht den Vorab-Decode. Laeuft am MK2.",
         schalter=("decoder_pre_decode_ab",),
+        ab_wenn=lambda cfg: cfg.operating.decoder_pre_decode and cfg.operating.decoder_pre_decode_ab,
     ),
     Messung(
         "nachbar_beleg", "entschieden",
@@ -791,9 +813,16 @@ def nach_status(status: str) -> list[Messung]:
     return [m for m in MESSPLAN if m.status == status]
 
 
-def laufende_ab() -> tuple[str, ...]:
-    """Schalter der A/B-Tests, die gerade Zeit verbrauchen."""
-    return tuple(s for m in MESSPLAN if m.status == "laufend" for s in m.schalter)
+def laufende_ab(cfg: AppConfig | None = None) -> tuple[str, ...]:
+    """Report the enabled A/B tests, including conditional control groups."""
+    return tuple(
+        schalter
+        for messung in MESSPLAN
+        if messung.status == "laufend"
+        and (messung.ab_wenn(cfg) if cfg is not None and messung.ab_wenn else
+             messung.ab_wenn is None)
+        for schalter in messung.schalter
+    )
 
 
 def faellige(heute: date | None = None) -> list[Messung]:

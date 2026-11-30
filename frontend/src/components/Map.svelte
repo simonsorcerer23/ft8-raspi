@@ -663,7 +663,7 @@
   <div class="map" bind:this={el}></div>
 
   <div class="footer">
-    <span>{mapStore.data.markers.length} Stationen</span>
+    <span>{mapStore.data.markers.length} {t('map.stations')}</span>
     {#if mapStore.mode !== 'worked'}
       <label>
         {t('map.heard_last')}

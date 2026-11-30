@@ -161,6 +161,7 @@ class Integration:
         self._last_ok: float | None = None
         self._last_error: str | None = None
         self._client: httpx.AsyncClient | None = None
+        self._retired = False
 
     async def __aenter__(self) -> Integration:
         self._client = httpx.AsyncClient(base_url=self.base_url or "", timeout=self.timeout)
@@ -171,8 +172,14 @@ class Integration:
             await self._client.aclose()
             self._client = None
 
+    async def retire(self) -> None:
+        self._retired = True
+        await self.__aexit__()
+
     @property
     def client(self) -> httpx.AsyncClient:
+        if self._retired:
+            raise httpx.RequestError("integration has been replaced")
         if self._client is None:
             self._client = httpx.AsyncClient(base_url=self.base_url or "", timeout=self.timeout)
         return self._client

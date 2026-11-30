@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
-from ft8_appliance.db import session_scope
+from ft8_appliance.db import qso_spool, session_scope
 from ft8_appliance.db.models import Qso
 from ft8_appliance.db.session import create_all, get_db_path, init_engine
 from ft8_appliance.runtime.orchestrator import Orchestrator
@@ -38,14 +38,12 @@ def _stub() -> SimpleNamespace:
         _spill_path=Orchestrator._spill_path,
         _qso_spill_drain_lock=asyncio.Lock(),
         _zentrale=None,
-        _qso_to_jsonable=Orchestrator._qso_to_jsonable,
-        _qso_from_jsonable=Orchestrator._qso_from_jsonable,
     )
 
 
 def test_qso_jsonable_roundtrip() -> None:
     kw = _qso_kwargs()
-    rt = Orchestrator._qso_from_jsonable(Orchestrator._qso_to_jsonable(kw))
+    rt = qso_spool.from_jsonable(qso_spool.to_jsonable(kw))
     assert rt["qso_start"] == kw["qso_start"]
     assert rt["call"] == "W1AW"
     assert rt["freq_hz"] == 14_074_000

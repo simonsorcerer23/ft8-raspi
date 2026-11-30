@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, func
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -428,10 +428,14 @@ class Ft4ProbeLog(Base):
 # ---------------------------------------------------------------------------
 class Blacklist(Base):
     __tablename__ = "blacklist"
+    __table_args__ = (
+        Index("uq_blacklist_operator_call", "user_callsign", "call", unique=True),
+        Index("uq_blacklist_shared_call", "call", unique=True,
+              sqlite_where=text("user_callsign IS NULL")),
+    )
 
-    # PK bleibt single-column aus SQLite-Migrations-Gruenden — Operator-
-    # Isolation via user_callsign-Filter in Repository.
-    call: Mapped[str] = mapped_column(String, primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    call: Mapped[str] = mapped_column(String)
     user_callsign: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
     added: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     reason: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -511,8 +515,14 @@ class Watchlist(Base):
     nicht DO3XR's).
     """
     __tablename__ = "watchlist"
+    __table_args__ = (
+        Index("uq_watchlist_operator_call", "user_callsign", "call", unique=True),
+        Index("uq_watchlist_shared_call", "call", unique=True,
+              sqlite_where=text("user_callsign IS NULL")),
+    )
 
-    call: Mapped[str] = mapped_column(String, primary_key=True)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    call: Mapped[str] = mapped_column(String)
     user_callsign: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
     added: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     note: Mapped[str | None] = mapped_column(String, nullable=True)

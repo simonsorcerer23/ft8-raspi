@@ -39,7 +39,7 @@ from datetime import datetime
 
 import httpx
 
-from ..util.adif import adif_mode
+from ..util.adif import adi_field, adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -106,12 +106,8 @@ class EqslErgebnis:
         return "; ".join(teile)
 
 
-def _feld(name: str, wert: object) -> str:
-    """Ein ADIF-Feld. Leere Werte fallen weg, sonst zaehlt die Laenge falsch."""
-    if wert is None:
-        return ""
-    s = str(wert).strip()
-    return f"<{name}:{len(s)}>{s}" if s else ""
+def _feld(name: str, value: object) -> str:
+    return adi_field(name, str(value).strip()) if value is not None else ""
 
 
 def _band_ohne_einheit(band: str | None) -> str:
@@ -146,7 +142,7 @@ def baue_adif(qsos: list[Qso], *, qth_nickname: str | None = None) -> str:
             _feld("rst_rcvd", q.rst_rcvd),
         ]
         if qth_nickname:
-            teile.append(_feld("app_eqsl_qth_nickname", qth_nickname))
+            teile.append(adi_field("app_eqsl_qth_nickname", qth_nickname.strip(), utf8=True))
         # <EOR> ohne Laengenangabe — ein fehlendes beendet den Import
         # der ganzen Datei ohne Meldung.
         zeilen.append(" ".join(t for t in teile if t) + " <eor>")

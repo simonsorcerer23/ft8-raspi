@@ -58,7 +58,8 @@ BILD_MAX = 2 * 1024 * 1024
 BILD_TYPEN = {"image/jpeg", "image/png"}
 PAUSE_MAX_S = 900.0
 QSO_FELDER = ("call", "band", "freq_hz", "mode", "rst_sent", "rst_rcvd", "grid_rcvd",
-              "qso_start", "qso_end", "my_grid", "my_power_w", "user_callsign", "notes")
+              "qso_start", "qso_end", "my_grid", "my_power_w", "user_callsign", "notes",
+              "station_callsign")
 
 
 class ZentraleFehler(RuntimeError):
@@ -295,6 +296,17 @@ class Zentrale:
             self._sha_cache[schluessel] = hashlib.sha256(pfad.read_bytes()).hexdigest()
         return self._sha_cache[schluessel]
 
+    def _bilddaten(self, datei: str | None, medientyp: str) -> tuple[str, Path] | None:
+        if medientyp not in BILD_TYPEN:
+            return None
+        try:
+            pfad = self._bild(datei)
+            if pfad is not None and 0 < pfad.stat().st_size <= BILD_MAX:
+                return self._sha(pfad), pfad
+        except OSError:
+            pass
+        return None
+
     async def karten(self, c: httpx.AsyncClient) -> bool:
         """Je Runde hoechstens STAPEL_KARTEN offene Karten und BILDER_JE_RUNDE Bilder.
 
@@ -327,11 +339,12 @@ class Zentrale:
         pfade: dict[str, Path] = {}
         zeilen = []
         for k in teil:
-            pfad = self._bild(k.pop("datei"))
+            bild = await asyncio.to_thread(
+                self._bilddaten, k.pop("datei"), k["medientyp"] or "image/jpeg"
+            )
             sha = None
-            if pfad is not None and (k["medientyp"] or "image/jpeg") in BILD_TYPEN \
-                    and 0 < pfad.stat().st_size <= BILD_MAX:
-                sha = await asyncio.to_thread(self._sha, pfad)
+            if bild is not None:
+                sha, pfad = bild
                 pfade[sha] = pfad
             if sha is None and k["schluessel"] in bekannt:
                 # Bild leer, zu gross, falscher Typ oder ausserhalb des Ordners:

@@ -591,6 +591,10 @@ export const en = {
   'wiz.default_power': 'Default TX power (max {max} W)',
 
   // ADIF-Export je Operator (Audit 14.11.2026, F7)
+  'log.adx_export': '⬇ ADX export ({who})',
+  'log.page_count': 'Page {page} of {total}',
+  'swr.qso_avg': 'Average SWR per QSO',
+  'swr.threshold': 'Limit {value}',
   'log.adif_export': '⬇ ADIF export ({who})',
   'log.adif_all': 'all',
 

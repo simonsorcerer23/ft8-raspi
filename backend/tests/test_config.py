@@ -334,3 +334,23 @@ def test_maskierte_zentrale_und_wlan_gehen_beim_speichern_nicht_verloren() -> No
     raw = {"zentrale": {"url": "https://andere.example.invalid"}}
     moved = AppConfig.model_validate(auf_laufende_legen(preserve_secrets(raw, current), current))
     assert moved.zentrale.token is None
+
+
+@pytest.mark.asyncio
+async def test_yaml_vorschau_aendert_nichts_und_schwaerzt_tokens() -> None:
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from ft8_appliance.web.routes.config import SaveConfigRequest, preview_config
+
+    running = AppConfig(operator={"callsign": "DK9XR"}, zentrale={"token": "original-token"})
+    orch = SimpleNamespace(config=running)
+    req = SaveConfigRequest(yaml_text="zentrale: {token: draft-token}\noperating: {mode: FT4}")
+    result = await preview_config(req, orch)
+    assert result.operating.mode == "FT4"
+    assert "draft-token" not in result.model_dump_json()
+    assert "original-token" not in result.model_dump_json()
+    assert running.operating.mode == "FT8"
+    assert running.zentrale.token == "original-token"
+    with pytest.raises(HTTPException) as invalid:
+        await preview_config(SaveConfigRequest(yaml_text="bands: ["), orch)
+    assert invalid.value.status_code == 400

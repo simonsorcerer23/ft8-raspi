@@ -10,13 +10,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from io import StringIO
 import secrets
+from typing import Literal
+from xml.etree.ElementTree import Element, SubElement, tostring
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 
-from ...util.adif import adif_mode
+from ...util.adif import adi_field, mode_fields
 from ..._version import __version__
 from ...db import session_scope
 from ...db.models import Qso
@@ -24,14 +26,6 @@ from ...runtime import Orchestrator
 from ..deps import get_orchestrator
 
 router = APIRouter()
-
-
-def _adif_field(tag: str, value: str | int | float | None) -> str:
-    """Format one ADIF field. None or empty strings are omitted."""
-    if value is None or value == "":
-        return ""
-    s = str(value)
-    return f"<{tag}:{len(s)}>{s}"
 
 
 def _adif_date_time(dt: datetime) -> tuple[str, str]:
@@ -53,53 +47,61 @@ def _dxcc_for_call(call: str | None, cty) -> str | None:
     return rec.entity.name
 
 
+def _qso_fields(q: Qso, active_op: str) -> dict[str, str | int | float | None]:
+    date_on, time_on = _adif_date_time(q.qso_start)
+    date_off, time_off = _adif_date_time(q.qso_end)
+    op_call = (q.user_callsign or active_op).upper()
+    return {
+        "CALL": q.call,
+        "QSO_DATE": date_on,
+        "TIME_ON": time_on,
+        "QSO_DATE_OFF": date_off,
+        "TIME_OFF": time_off,
+        "BAND": q.band,
+        "FREQ": f"{q.freq_hz / 1_000_000:.6f}",
+        **mode_fields(q.mode),
+        "RST_SENT": q.rst_sent,
+        "RST_RCVD": q.rst_rcvd,
+        "GRIDSQUARE": q.grid_rcvd,
+        "MY_GRIDSQUARE": q.my_grid,
+        "TX_PWR": q.my_power_w,
+        "OPERATOR": op_call,
+        "STATION_CALLSIGN": (q.station_callsign or op_call).upper(),
+    }
+
+
+_HEADER_FIELDS = {"ADIF_VER": "3.1.4", "PROGRAMID": "ft8-raspi", "PROGRAMVERSION": __version__}
+
+
 def _render_adif(qsos: list[Qso], active_op: str, cty) -> str:
     out = StringIO()
-    progver = __version__
-    out.write(
-        f"FT8 Raspi Appliance - ADIF export v{progver}\n"
-        f"<ADIF_VER:5>3.1.4 "
-        f"<PROGRAMID:9>ft8-raspi "
-        f"{_adif_field('PROGRAMVERSION', progver)} "
-        f"<EOH>\n"
-    )
+    out.write(f"FT8 Raspi Appliance - ADIF export v{__version__}\n")
+    out.write(" ".join(adi_field(tag, v) for tag, v in _HEADER_FIELDS.items()) + " <EOH>\n")
     for q in qsos:
-        date_on, time_on = _adif_date_time(q.qso_start)
-        date_off, time_off = _adif_date_time(q.qso_end)
-        op_call = (q.user_callsign or active_op).upper()
-        # ADIF trennt die beiden Felder: OPERATOR ist die Person (Heimat-
-        # Call), STATION_CALLSIGN das Rufzeichen, das ueber die Luft ging —
-        # bei Auslandsbetrieb also "9A/DK9XR". Die Spalte wird beim Loggen
-        # genau dafuer gefuellt (StateMachine._emit_log_qso), der Export las
-        # sie nur nie und schrieb in beide Felder den Heimat-Call. Damit
-        # bekamen LotW/eQSL/ClubLog aus diesem File DX-QSOs unter dem
-        # falschen Rufzeichen. ClubLog- und QRZ-Direktupload machen es
-        # schon richtig — nur der manuelle Export nicht.
-        station_call = (q.station_callsign or op_call).upper()
-        dxcc_name = _dxcc_for_call(q.call, cty)
-        fields = "".join([
-            _adif_field("CALL", q.call),
-            _adif_field("QSO_DATE", date_on),
-            _adif_field("TIME_ON", time_on),
-            _adif_field("QSO_DATE_OFF", date_off),
-            _adif_field("TIME_OFF", time_off),
-            _adif_field("BAND", q.band),
-            _adif_field("FREQ", f"{q.freq_hz / 1_000_000:.6f}"),
-            adif_mode(q.mode, _adif_field, uppercase=True),
-            _adif_field("RST_SENT", q.rst_sent),
-            _adif_field("RST_RCVD", q.rst_rcvd),
-            _adif_field("GRIDSQUARE", q.grid_rcvd),
-            _adif_field("MY_GRIDSQUARE", q.my_grid),
-            _adif_field("TX_PWR", q.my_power_w),
-            # Sebastian-Audit v0.3.3: zusaetzliche Standard-Felder fuer
-            # LotW / eQSL / ClubLog-Upload-Kompatibilitaet.
-            _adif_field("OPERATOR", op_call),
-            _adif_field("STATION_CALLSIGN", station_call),
-            _adif_field("COUNTRY", dxcc_name),
-            "<EOR>",
-        ])
-        out.write(fields + "\n")
+        fields = _qso_fields(q, active_op)
+        fields["COUNTRY"] = _dxcc_for_call(q.call, cty)
+        out.write("".join(adi_field(tag, v) for tag, v in fields.items()) + "<EOR>\n")
     return out.getvalue()
+
+
+def _render_adx(qsos: list[Qso], active_op: str, cty) -> bytes:
+    root = Element("ADX")
+    header = SubElement(root, "HEADER")
+    for tag, header_value in _HEADER_FIELDS.items():
+        SubElement(header, tag).text = header_value
+    records = SubElement(root, "RECORDS")
+    for q in qsos:
+        record = SubElement(records, "RECORD")
+        fields = _qso_fields(q, active_op)
+        fields["COUNTRY_INTL"] = _dxcc_for_call(q.call, cty)
+        fields["COMMENT_INTL"] = q.notes
+        for tag, value in fields.items():
+            if value is not None and value != "":
+                # XML 1.0 excludes control characters except TAB, CR and LF.
+                SubElement(record, tag).text = "".join(
+                    c for c in str(value) if c in "\t\r\n" or (ord(c) >= 32 and c not in "\ufffe\uffff")
+                )
+    return tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def _operator_label(orch: Orchestrator, operator: str | None = None) -> str:
@@ -160,7 +162,8 @@ async def export_adif(
             "des DO3XR-Accounts."
         ),
     ),
-) -> PlainTextResponse:
+    format: Literal["adi", "adx"] = "adi",
+) -> Response:
     """Return the QSO log as an ADIF file.
 
     Sebastian Audit 2026-05-24: dynamische Version + Multi-Op-Filename
@@ -186,6 +189,13 @@ async def export_adif(
         rows = list((await s.execute(stmt)).scalars())
 
     filename = _export_filename(filter_op)
+    if format == "adx":
+        filename = filename.removesuffix(".adif") + ".adx"
+        return Response(
+            _render_adx(rows, active_op, cty),
+            media_type="application/xml",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
     return PlainTextResponse(
         _render_adif(rows, active_op, cty),
         headers={

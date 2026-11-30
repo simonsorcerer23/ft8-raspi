@@ -16,7 +16,7 @@ from ft8_appliance.analyse.messplan import (
     KERN_PICK_ATTEMPT, MESSPLAN, STATUS, TELEMETRIE_TABELLEN, abgedeckte_groessen,
     abgedeckte_schalter,
 )
-from ft8_appliance.config.models import OperatingConfig
+from ft8_appliance.config.models import AppConfig, OperatingConfig, RotorConfig
 from ft8_appliance.db import models as m
 
 WURZEL = Path(__file__).resolve().parents[2]
@@ -73,7 +73,11 @@ def test_jede_messgroesse_gibt_es_wirklich() -> None:
             elif g not in tabellen:
                 falsch.append(g)
         for s in messung.schalter:
-            if s not in OperatingConfig.model_fields:
+            if s.startswith("rotor."):
+                bekannt = s.split(".", 1)[1] in RotorConfig.model_fields
+            else:
+                bekannt = s in OperatingConfig.model_fields
+            if not bekannt:
                 falsch.append(f"schalter:{s}")
     assert not falsch, f"gibt es nicht: {falsch}"
 
@@ -125,3 +129,24 @@ def test_hoechstens_zwei_ab_gleichzeitig() -> None:
     laufen = laufende_ab()
     assert len(laufen) <= MAX_GLEICHZEITIGE_AB, (
         f"zu viele A/B gleichzeitig: {sorted(laufen)}")
+
+
+def test_aktive_psk_und_rotor_kontrollen_zaehlen_zum_budget() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from ft8_appliance.analyse.messplan import laufende_ab
+
+    operating = {"autopilot_enabled": True, "autopilot_psk_aktivitaet": True,
+                 "autopilot_allowed_bands": ["20m", "40m"],
+                 "decoder_pre_decode": True, "decoder_pre_decode_ab": True}
+    daten = {"operating": operating, "rotor": {"enabled": True},
+             "antennas": [{"name": "all", "bands": ["20m", "40m"], "auto_band_switch": False}]}
+    cfg = AppConfig.model_validate(daten)
+    assert set(laufende_ab(cfg)) == {"rotor.enabled", "decoder_pre_decode_ab"}
+    daten["antennas"][0]["auto_band_switch"] = True
+    with pytest.raises(ValidationError, match="simultaneous A/B tests"):
+        AppConfig.model_validate(daten)
+    daten["rotor"]["trockenlauf"] = True
+    cfg = AppConfig.model_validate(daten)
+    assert set(laufende_ab(cfg)) == {"autopilot_psk_aktivitaet", "decoder_pre_decode_ab"}

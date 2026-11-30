@@ -591,6 +591,10 @@ export const de = {
   'wiz.default_power': 'Standard-Sendeleistung (max {max} W)',
 
   // ADIF-Export je Operator (Audit 14.11.2026, F7)
+  'log.adx_export': '⬇ ADX-Export ({who})',
+  'log.page_count': 'Seite {page} / {total}',
+  'swr.qso_avg': 'Mittleres SWR je QSO',
+  'swr.threshold': 'Grenzwert {value}',
   'log.adif_export': '⬇ ADIF-Export ({who})',
   'log.adif_all': 'alle',
 
