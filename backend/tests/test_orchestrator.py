@@ -664,7 +664,14 @@ async def test_config_hot_reload_propagates_active_antenna() -> None:
             f"hot-reload didn't update _active_antenna, got {orch._active_antenna!r}"
         # Status snapshot agrees (no stale data in the SSE/StatusBar path).
         assert orch.status().active_antenna == "main"
+        before = orch.state_machine.ctx.my_grid
+        new_cfg.operator.default_locator = None
+        orch._gps_locator = None
+        await orch.on_config_changed(new_cfg)
+        after = orch.state_machine.ctx.my_grid
         await orch.stop()
+        assert before == "JN58td"
+        assert after == ""
 
 
 @pytest.mark.asyncio

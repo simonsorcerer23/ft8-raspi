@@ -4856,8 +4856,7 @@ class Orchestrator:
         self.state_machine.ctx.home_country = new_cfg.operator.home_country
         self.state_machine.ctx.current_operating_country = new_cfg.operator.current_operating_country
         self.state_machine.ctx.current_operating_suffix = new_cfg.operator.current_operating_suffix
-        if new_cfg.operator.default_locator:
-            self.state_machine.ctx.my_grid = new_cfg.operator.default_locator
+        self.state_machine.ctx.my_grid = self.aktueller_locator() or ""
         # Operating limits → guards
         self.state_machine.limits.swr_max = new_cfg.operating.swr_max
         self.state_machine.limits.alc_max = new_cfg.operating.alc_max
@@ -10565,9 +10564,7 @@ class Orchestrator:
             except Exception:
                 gps_grid = None
         self._gps_locator = gps_grid
-        standort = self.aktueller_locator()
-        if standort:
-            self.state_machine.ctx.my_grid = standort
+        self.state_machine.ctx.my_grid = self.aktueller_locator() or ""
 
         # Mirror the worked-set into the state machine for the hunting-picker
         self.state_machine.ctx.worked = self._worked_calls
