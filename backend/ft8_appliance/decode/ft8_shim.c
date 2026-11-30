@@ -5,13 +5,13 @@
  *   monitor_init -> for each block: monitor_process -> ftx_find_candidates
  *   -> for each candidate: ftx_decode_candidate -> ftx_message_decode
  *
- * Designed to be re-entrant per slot: no static state besides function-
- * local arrays. Hash-based duplicate detection uses message.hash; we
- * keep a small fixed-size set local to the call. Non-standard
- * callsign hash lookups (the "<XYZ>" syntax) are not supported here —
- * the callsign hash interface is passed as NULL.
+ * Slot buffers and candidate results are local to each call. Native
+ * decoding can overlap on multiple Python threads. Shared callsign and
+ * statistics state is protected separately from the decoding loops.
  */
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -100,10 +100,9 @@ static char s_tsan_fence;
  * aufgeloest, sofern wir den Call vorher mal mit-vollem-Namen
  * gesehen haben.
  *
- * KEINE Synchronisation noetig: Innerhalb eines Slots wird die Tabelle
- * nur aus der seriellen Sammelphase beschrieben (s. Multicore-Kommentar
- * oben); die parallelen Phasen lesen sie nicht einmal. Zwischen Slots
- * ruft der Orchestrator die Decoder nacheinander auf.
+ * The serial phase of each pass accesses the table through these callbacks.
+ * Separate passes, TX encoding and Python calls can run concurrently.
+ * Keep the lock around the table operations, never around a whole decode.
  */
 #define HASH_TABLE_SIZE 1024  /* 2026-09-06: war 256; Hint-Pass validiert gegen bekannte Calls, mehr Kandidaten = mehr Treffer */
 
@@ -113,10 +112,12 @@ typedef struct {
     bool     used;
 } hash_entry_t;
 
+static pthread_mutex_t s_hash_lock = PTHREAD_MUTEX_INITIALIZER;
 static hash_entry_t s_hash_table[HASH_TABLE_SIZE];
 static int s_hash_head = 0;  /* circular buffer write index */
 
 static bool shim_lookup_hash(ftx_callsign_hash_type_t type, uint32_t hash, char* call_out) {
+    pthread_mutex_lock(&s_hash_lock);
     for (int i = 0; i < HASH_TABLE_SIZE; ++i) {
         if (!s_hash_table[i].used) continue;
         uint32_t stored = s_hash_table[i].n22;
@@ -142,19 +143,23 @@ static bool shim_lookup_hash(ftx_callsign_hash_type_t type, uint32_t hash, char*
              * Calls sind ohnehin max. 11 Zeichen (pack58). */
             strncpy(call_out, s_hash_table[i].call, 11);
             call_out[11] = '\0';
+            pthread_mutex_unlock(&s_hash_lock);
             return true;
         }
     }
+    pthread_mutex_unlock(&s_hash_lock);
     return false;
 }
 
 static void shim_save_hash(const char* callsign, uint32_t n22) {
+    pthread_mutex_lock(&s_hash_lock);
     /* Dedup: existing entry mit gleichem n22 -> Call aktualisieren
      * (sollte gleich sein, aber defensiv). */
     for (int i = 0; i < HASH_TABLE_SIZE; ++i) {
         if (s_hash_table[i].used && s_hash_table[i].n22 == n22) {
             strncpy(s_hash_table[i].call, callsign, 13);
             s_hash_table[i].call[13] = '\0';
+            pthread_mutex_unlock(&s_hash_lock);
             return;
         }
     }
@@ -164,6 +169,7 @@ static void shim_save_hash(const char* callsign, uint32_t n22) {
     s_hash_table[s_hash_head].call[13] = '\0';
     s_hash_table[s_hash_head].used = true;
     s_hash_head = (s_hash_head + 1) % HASH_TABLE_SIZE;
+    pthread_mutex_unlock(&s_hash_lock);
 }
 
 static void shim_save_hash_noop(const char* callsign, uint32_t n22) { (void)callsign; (void)n22; }
@@ -201,26 +207,26 @@ static uint32_t _call_n22(const char* callsign) {
     return (uint32_t)(((47055833459ull * n58) >> (64 - 22)) & 0x3FFFFFul);
 }
 
+int ft8_shim_hash_table_count(void);
+
 int ft8_shim_hash_table_save(const char* callsign, uint32_t n22)
 {
     if (callsign == NULL || callsign[0] == '\0') return -1;
     if (n22 == 0) n22 = _call_n22(callsign);
     if (n22 == 0) return -1;   /* ungueltige Zeichen */
     shim_save_hash(callsign, n22);
-    int count = 0;
-    for (int i = 0; i < HASH_TABLE_SIZE; ++i) {
-        if (s_hash_table[i].used) ++count;
-    }
-    return count;
+    return ft8_shim_hash_table_count();
 }
 
 /* Liefert die aktuelle Hash-Tabelle-Belegung fuer Debug/Status. */
 int ft8_shim_hash_table_count(void)
 {
     int count = 0;
+    pthread_mutex_lock(&s_hash_lock);
     for (int i = 0; i < HASH_TABLE_SIZE; ++i) {
         if (s_hash_table[i].used) ++count;
     }
+    pthread_mutex_unlock(&s_hash_lock);
     return count;
 }
 
@@ -238,7 +244,7 @@ int ft8_shim_hash_table_count(void)
 
 /* 2026-09-06: Experimentier-Knoepfe (Laufzeit, fuer Benchmarks auf dem
  * WSJT-X-Korpus). Defaults = produktives Verhalten. */
-static int s_knob_sub_score   = 15;   /* Subtraktion nur fuer Decodes mit score >= .
+static _Atomic int s_knob_sub_score   = 15;   /* Subtraktion nur fuer Decodes mit score >= .
                                        * 2026-09-09 am Pi 5 gemessen (22 Referenz-
                                        * aufnahmen): 20 -> 311 Treffer / 17 unbestaetigte,
                                        * 15 -> 312 / 15, bei gleicher Laufzeit. Unter 15
@@ -246,32 +252,33 @@ static int s_knob_sub_score   = 15;   /* Subtraktion nur fuer Decodes mit score 
                                        * ungepruefte Decodes gegen einen von WSJT-X
                                        * bestaetigten — bei der Phantom-Empfindlichkeit
                                        * der Station die bessere Seite. */
-static int s_knob_hint_osr    = 4;    /* time/freq-OSR des Hint-Passes (2026-09-06: 4, mit 2-Symbol-Fenster) */
-static int s_knob_sub_rounds  = 2;    /* Subtract-Runden */
-static int s_knob_min_score   = 10;   /* Kandidaten-Mindestscore std/deep */
-static int s_knob_deep_ldpc   = 50;   /* LDPC-Iterationen deep */
-static int s_knob_std_tosr    = 4;    /* time_osr des std-Passes (2026-09-06: 4 — Korpus 256 -> 265, +13 ms x86) */
-static int s_knob_std_ldpc    = 25;   /* LDPC-Iterationen std */
-static int s_knob_deep_fosr   = 4;    /* freq_osr des deep-Passes */
-static int s_knob_max_cand    = 300;  /* Kandidaten pro Pass (Puffer 1200) */
-static int s_knob_window_std  = 0;    /* monitor window_mode (s. monitor.h) fuer osr-2-Paesse */
-static int s_knob_window_deep = 4;    /* ... fuer osr-4-Paesse: Hann 2 Symbole statt 4 (Korpus: deep 0 -> 14 Decodes) */
-static int s_knob_window_hint = 4;
-static int s_knob_window_ft4  = 4;    /* ... fuer FT4-Paesse (osr 4): Hann 2 Symbole; Original-Fenster machte deep SCHLECHTER als std (13 vs 25 von 48) */    /* ... fuer den Hint-Pass */
-static int s_knob_refine      = 1;    /* Feinsync-Demodulation im Hint-Pass nach BP/OSD-Fehlschlag */
-static int s_knob_refine_max  = 40;   /* max. verfeinerte Kandidaten pro Slot */
-static int s_knob_refine_span   = 4;  /* Feinsuche: +-N Schritte */
-static int s_knob_refine_tstep  = 60; /* Zeitschritt in Samples */
-static int s_knob_refine_fstep  = 20; /* Frequenzschritt in 0,01 Hz */
-static int s_knob_refine_nogate = 1;  /* 1: Feinsync-Decodes per BP+CRC (ohne OSD) brauchen keinen bekannten Call — so vertrauenswuerdig wie der std-Pass */
-static int s_knob_llr_scales  = 1;    /* 1 = nur BP mit Original-LLR; 2..4 = zusaetzliche Skalierungen (WSJT-X: llra..llrd) */
-static int s_knob_threads     = 0;    /* 2026-09-09: Threads je Kandidatenschleife; 0 = alle Kerne (omp_get_max_threads), 1 = seriell */
+static _Atomic int s_knob_hint_osr    = 4;    /* time/freq-OSR des Hint-Passes (2026-09-06: 4, mit 2-Symbol-Fenster) */
+static _Atomic int s_knob_sub_rounds  = 2;    /* Subtract-Runden */
+static _Atomic int s_knob_min_score   = 10;   /* Kandidaten-Mindestscore std/deep */
+static _Atomic int s_knob_deep_ldpc   = 50;   /* LDPC-Iterationen deep */
+static _Atomic int s_knob_std_tosr    = 4;    /* time_osr des std-Passes (2026-09-06: 4 — Korpus 256 -> 265, +13 ms x86) */
+static _Atomic int s_knob_std_ldpc    = 25;   /* LDPC-Iterationen std */
+static _Atomic int s_knob_deep_fosr   = 4;    /* freq_osr des deep-Passes */
+static _Atomic int s_knob_max_cand    = 300;  /* Kandidaten pro Pass (Puffer 1200) */
+static _Atomic int s_knob_window_std  = 0;    /* monitor window_mode (s. monitor.h) fuer osr-2-Paesse */
+static _Atomic int s_knob_window_deep = 4;    /* ... fuer osr-4-Paesse: Hann 2 Symbole statt 4 (Korpus: deep 0 -> 14 Decodes) */
+static _Atomic int s_knob_window_hint = 4;
+static _Atomic int s_knob_window_ft4  = 4;    /* ... fuer FT4-Paesse (osr 4): Hann 2 Symbole; Original-Fenster machte deep SCHLECHTER als std (13 vs 25 von 48) */    /* ... fuer den Hint-Pass */
+static _Atomic int s_knob_refine      = 1;    /* Feinsync-Demodulation im Hint-Pass nach BP/OSD-Fehlschlag */
+static _Atomic int s_knob_refine_max  = 40;   /* max. verfeinerte Kandidaten pro Slot */
+static _Atomic int s_knob_refine_span   = 4;  /* Feinsuche: +-N Schritte */
+static _Atomic int s_knob_refine_tstep  = 60; /* Zeitschritt in Samples */
+static _Atomic int s_knob_refine_fstep  = 20; /* Frequenzschritt in 0,01 Hz */
+static _Atomic int s_knob_refine_nogate = 1;  /* 1: Feinsync-Decodes per BP+CRC (ohne OSD) brauchen keinen bekannten Call — so vertrauenswuerdig wie der std-Pass */
+static _Atomic int s_knob_llr_scales  = 1;    /* 1 = nur BP mit Original-LLR; 2..4 = zusaetzliche Skalierungen (WSJT-X: llra..llrd) */
+static _Atomic int s_knob_threads     = 0;    /* 2026-09-09: Threads je Kandidatenschleife; 0 = alle Kerne (omp_get_max_threads), 1 = seriell */
 
 /* Threads fuer die naechste parallele Kandidatenschleife. Wird in der
  * num_threads()-Klausel ausgewertet, also bei jedem Eintritt neu. */
 static int _shim_threads(void) {
 #ifdef _OPENMP
-    if (s_knob_threads > 0) return s_knob_threads;
+    int threads = s_knob_threads;
+    if (threads > 0) return threads;
     int n = omp_get_max_threads();
     return n > 0 ? n : 1;
 #else
@@ -284,6 +291,12 @@ static int _shim_threads(void) {
 int ft8_shim_omp_max_threads(void) { return _shim_threads(); }
 
 int ft8_shim_set_knob(const char* name, int value) {
+    if (name == NULL) return -1;
+    if (strcmp(name, "hint_osr") == 0 || strcmp(name, "std_tosr") == 0 ||
+        strcmp(name, "deep_fosr") == 0) {
+        /* FT8 monitor buffers are sized by the FFT and split into whole subblocks. */
+        if (value < 1 || value > 8 || 1920 % value != 0) return -1;
+    }
     if (strcmp(name, "sub_score") == 0) s_knob_sub_score = value;
     else if (strcmp(name, "threads") == 0) s_knob_threads = value < 0 ? 0 : value;
     else if (strcmp(name, "hint_osr") == 0) s_knob_hint_osr = value;
@@ -651,7 +664,7 @@ int ft8_shim_decode_slot_multipass(
 
 /* v0.8.0 Build D: Adaptive LDPC-Iter-Factor — fwd-declared HIER damit
  * _ft8_decode_one_pass darauf zugreifen kann. Definition kommt unten. */
-static int s_ldpc_factor_pct;
+static _Thread_local int s_ldpc_factor_pct;
 
 
 static int _osd_crc_ok(const uint8_t plain174[FTX_LDPC_N]);
@@ -790,7 +803,14 @@ typedef struct {
     uint64_t pass_refine; /* 2026-09-06: Decodes erst nach Feinsync-Demodulation */
 } ft8_shim_pass_stats_t;
 
-static ft8_shim_pass_stats_t s_pass_stats = {0, 0, 0, 0, 0};
+static pthread_mutex_t s_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static ft8_shim_pass_stats_t s_pass_stats;
+
+#define SHIM_COUNT(field, amount) do { \
+    pthread_mutex_lock(&s_stats_lock); \
+    s_pass_stats.field += (amount); \
+    pthread_mutex_unlock(&s_stats_lock); \
+} while (0)
 
 /* v0.8.0 Build D: Adaptive LDPC-Iter-Factor.
  *
@@ -801,7 +821,7 @@ static ft8_shim_pass_stats_t s_pass_stats = {0, 0, 0, 0, 0};
  * Range geclamped 30..400 fuer Sanity. */
 /* s_ldpc_factor_pct: fwd-declared oben bei _ft8_decode_one_pass.
  * Hier setzen wir den Default-Wert + die public-Setter/Getter. */
-static int s_ldpc_factor_pct = 100;
+static _Thread_local int s_ldpc_factor_pct = 100;
 
 void ft8_shim_set_ldpc_factor(int pct) {
     if (pct < 30) pct = 30;
@@ -813,20 +833,17 @@ int ft8_shim_get_ldpc_factor(void) { return s_ldpc_factor_pct; }
 
 
 void ft8_shim_pass_stats_reset(void) {
-    s_pass_stats.pass_standard = 0;
-    s_pass_stats.pass_deep = 0;
-    s_pass_stats.pass_subtract_residual = 0;
-    s_pass_stats.pass_hint = 0;
-    s_pass_stats.slots_decoded = 0;
-    s_pass_stats.pass_subtract_round2 = 0;
-    s_pass_stats.pass_osd = 0;
-    s_pass_stats.pass_refine = 0;
+    pthread_mutex_lock(&s_stats_lock);
+    memset(&s_pass_stats, 0, sizeof(s_pass_stats));
+    pthread_mutex_unlock(&s_stats_lock);
 }
 
 void ft8_shim_pass_stats_get(ft8_shim_pass_stats_t* out) {
-    if (out != NULL) *out = s_pass_stats;
+    if (out == NULL) return;
+    pthread_mutex_lock(&s_stats_lock);
+    *out = s_pass_stats;
+    pthread_mutex_unlock(&s_stats_lock);
 }
-
 
 /* v0.7.0 Anti-WSJT-X Build 1: Subtract helper. Synthesize the decoded
  * message at its measured (freq, dt) and subtract from the signal in
@@ -856,7 +873,9 @@ static bool _ft8_text_has_known_call(const char* text) {
     strncpy(buf, text, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
 
-    char* tok = strtok(buf, " ");
+    char* saveptr;
+    char* tok = strtok_r(buf, " ", &saveptr);
+    pthread_mutex_lock(&s_hash_lock);
     int n_checked = 0;
     while (tok != NULL && n_checked < 8) {
         /* nur Tokens die wie ein Callsign aussehen (>=3 chars, alphanumerisch + slash) */
@@ -865,13 +884,15 @@ static bool _ft8_text_has_known_call(const char* text) {
             for (int i = 0; i < HASH_TABLE_SIZE; ++i) {
                 if (!s_hash_table[i].used) continue;
                 if (strncmp(s_hash_table[i].call, tok, sizeof(s_hash_table[i].call)) == 0) {
+                    pthread_mutex_unlock(&s_hash_lock);
                     return true;
                 }
             }
         }
-        tok = strtok(NULL, " ");
+        tok = strtok_r(NULL, " ", &saveptr);
         n_checked++;
     }
+    pthread_mutex_unlock(&s_hash_lock);
     return false;
 }
 
@@ -898,9 +919,9 @@ static inline int _b91_parity_and(const bits91_t* a, const bits91_t* b) {
 }
 static inline int _b91_zero(const bits91_t* b) { return b->w[0] == 0 && b->w[1] == 0; }
 
-static int s_osd_depth = 2;           /* 0 aus, 1 Ordnung 1, 2 Ordnung 1+2 (teilweise) */
-static int s_osd_order2_tail = 60;    /* Ordnung 2 nur ueber die unsichersten N Infobits */
-static int s_osd_crc_tries = 16;      /* beste Kandidaten nach Metrik, die eine CRC-Pruefung bekommen */
+static _Atomic int s_osd_depth = 2;           /* 0 aus, 1 Ordnung 1, 2 Ordnung 1+2 (teilweise) */
+static _Atomic int s_osd_order2_tail = 60;    /* Ordnung 2 nur ueber die unsichersten N Infobits */
+static _Atomic int s_osd_crc_tries = 16;      /* beste Kandidaten nach Metrik, die eine CRC-Pruefung bekommen */
 #define OSD_CRC_TRIES_MAX 32
 /* 2026-09-09: die OSD-Diagnosewerte (nhard, metric) waren globale
  * Variablen, die der Hint-Pass nach dem Aufruf las. Mit parallelen
@@ -937,17 +958,16 @@ static int _osd_crc_ok(const uint8_t plain174[FTX_LDPC_N]) {
 
 typedef struct { float metric; int i, j; } osd_cand_t;
 
-/* Generatorzeilen fuer OSD, einmal berechnet, danach nur gelesen.
- * 2026-09-09: die Initialisierung war "lazy" im ersten _osd_decode-Aufruf —
- * mit parallelen Kandidaten ein Wettlauf beim allerersten Slot. Jetzt ruft
- * die serielle Phase vor jeder parallelen Schleife _osd_gen_ensure(); die
- * Pruefung in _osd_decode bleibt nur als Netz fuer andere Aufrufer. */
+/* Initialise once before any decoder thread reads the generator. */
 static bits91_t s_osd_gen[FTX_LDPC_N];
-static int      s_osd_gen_ready = 0;
-static void _osd_gen_ensure(void) {
-    if (s_osd_gen_ready) return;
+static pthread_once_t s_osd_gen_once = PTHREAD_ONCE_INIT;
+
+static void _osd_gen_init(void) {
     for (int n = 0; n < FTX_LDPC_N; ++n) _osd_gen_row(n, &s_osd_gen[n]);
-    s_osd_gen_ready = 1;
+}
+
+static void _osd_gen_ensure(void) {
+    pthread_once(&s_osd_gen_once, _osd_gen_init);
 }
 
 /* Liefert 1 und plain174, wenn ein Codewort mit gueltiger CRC gefunden wurde.
@@ -1282,9 +1302,9 @@ static int _ft8_hint_pass(
         if (via_osd && (res[idx].nhard > 32 || res[idx].metric > 60.0f)) continue;
         /* jetzt regulaer entpacken, damit die Calls in die Tabelle kommen */
         ftx_message_decode(message, &s_hash_if, text, &offsets);
-        if (via_refine) s_pass_stats.pass_refine++;
+        if (via_refine) SHIM_COUNT(pass_refine, 1);
         if (via_osd) {
-            s_pass_stats.pass_osd++;
+            SHIM_COUNT(pass_osd, 1);
             if (getenv("FT8_SHIM_OSD_DEBUG") != NULL)
                 fprintf(stderr, "OSD-DEBUG %s | nhard=%d metric=%.1f score=%d\n", text, res[idx].nhard, res[idx].metric, cand->score);
         }
@@ -1536,13 +1556,13 @@ int ft8_shim_decode_slot_v2(
         before = num_out;
         num_out = _ft8_decode_one_pass(signal, FT8_SLOT_SAMPLES, s_knob_std_tosr, 2, s_knob_std_ldpc,
                                         out, max_out, seen, &num_seen, 0);
-        s_pass_stats.pass_standard += (num_out - before);
+        SHIM_COUNT(pass_standard, num_out - before);
         before = num_out;
         if (num_out < max_out) {
             num_out = _ft8_decode_one_pass(signal, FT8_SLOT_SAMPLES, 4, s_knob_deep_fosr, s_knob_deep_ldpc,
                                             out, max_out, seen, &num_seen, num_out);
         }
-        s_pass_stats.pass_deep += (num_out - before);
+        SHIM_COUNT(pass_deep, num_out - before);
 
         /* Subtract-Runden: alles Neue der letzten Runde kohaerent abziehen,
          * dann standard + deep ueber das Residuum. JTDX faehrt 2-3 Runden;
@@ -1565,8 +1585,8 @@ int ft8_shim_decode_slot_v2(
                 num_out = _ft8_decode_one_pass(signal, FT8_SLOT_SAMPLES, 4, s_knob_deep_fosr, s_knob_deep_ldpc,
                                                 out, max_out, seen, &num_seen, num_out);
             }
-            if (round == 0) s_pass_stats.pass_subtract_residual += (num_out - before);
-            else            s_pass_stats.pass_subtract_round2 += (num_out - before);
+            if (round == 0) SHIM_COUNT(pass_subtract_residual, num_out - before);
+            else            SHIM_COUNT(pass_subtract_round2, num_out - before);
         }
 
         before = num_out;
@@ -1574,9 +1594,9 @@ int ft8_shim_decode_slot_v2(
             num_out = _ft8_hint_pass_signal(signal, FT8_SLOT_SAMPLES, s_knob_hint_osr, s_knob_hint_osr,
                                              out, max_out, seen, &num_seen, num_out);
         }
-        s_pass_stats.pass_hint += (num_out - before);
+        SHIM_COUNT(pass_hint, num_out - before);
 
-        s_pass_stats.slots_decoded++;
+        SHIM_COUNT(slots_decoded, 1);
     } else {
         /* mode 0 / default: standard */
         num_out = _ft8_decode_one_pass(signal, FT8_SLOT_SAMPLES, s_knob_std_tosr, 2, s_knob_std_ldpc,
@@ -1829,7 +1849,7 @@ int ft4_shim_decode_slot_v2(
                     int n4 = _ft4_decode_one_pass_signal(signal, 4, 4, 50, out + n, max_out - n, out, n);
                     if (n4 > 0) n += n4;
                 }
-                s_pass_stats.pass_subtract_residual += (n - round_end);
+                SHIM_COUNT(pass_subtract_residual, n - round_end);
             }
         }
         free(signal);

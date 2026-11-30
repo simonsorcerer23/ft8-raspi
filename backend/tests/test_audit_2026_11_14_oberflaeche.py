@@ -7,6 +7,7 @@ je Operator, ADIF-Dateiname, eQSL-QTH-Nickname), wird ueber die API geprueft.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -224,6 +225,7 @@ def _operator_client():
 
     class _Orch:
         def __init__(self) -> None:
+            self._config_rmw_lock = asyncio.Lock()
             self.config = AppConfig.model_validate({
                 "operators": [{
                     "callsign": "DK9XR", "license_class": "A",
@@ -234,7 +236,10 @@ def _operator_client():
                 "antennas": [{"name": "dipol", "bands": ["15m"]}],
             })
 
-        async def persist_config(self) -> None:
+        def _starte_logbuch_uploads_falls_noetig(self) -> None:
+            pass
+
+        async def _persist_config_locked(self) -> None:
             pass
 
         def reload_active_operator_integrations(self) -> None:

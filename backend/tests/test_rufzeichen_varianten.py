@@ -281,7 +281,8 @@ def _orch_fuer_routen(op: OperatorConfig) -> SimpleNamespace:
 
     return SimpleNamespace(
         config=SimpleNamespace(operators=[op], active_callsign=HEIM),
-        persist_config=persist,
+        _persist_config_locked=persist,
+        _config_rmw_lock=asyncio.Lock(),
         vergiss_ohne_einrichtung=lambda *a: None,
         starte_eqsl_loop_falls_noetig=lambda *a: False,
     )

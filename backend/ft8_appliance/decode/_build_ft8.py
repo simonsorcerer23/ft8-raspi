@@ -322,8 +322,8 @@ ffi.set_source(
     # sie ist, ihre Funktionen sind zustandsfrei und werden aus den
     # parallelen Schleifen nur aufgerufen. Ohne diese beiden Flags baut
     # derselbe Code seriell.
-    extra_compile_args=["-Wno-error=incompatible-pointer-types", "-fopenmp"],
-    extra_link_args=["-fopenmp"],
+    extra_compile_args=["-Wno-error=incompatible-pointer-types", "-fopenmp", "-pthread"],
+    extra_link_args=["-fopenmp", "-pthread"],
 )
 
 

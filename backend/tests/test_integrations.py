@@ -287,8 +287,9 @@ async def test_psk_reporter_upload_deduplicates_per_call_band_mode(
     client._next_flush_at = time.time() + 3600
     built: list[list[object]] = []
 
-    def fake_build(spots: list[object]) -> bytes:
-        built.append(spots)
+    def fake_build(spots: list[object], **kwargs) -> bytes:
+        if spots:
+            built.append(spots)
         return b"packet"
 
     monkeypatch.setattr(client, "_build_ipfix_packet", fake_build)
@@ -339,14 +340,8 @@ async def test_psk_reporter_upload_splits_large_batches(
 ) -> None:
     client = PskReporterClient(my_call="DK9XR", my_grid="JN58TD")
     client._next_flush_at = time.time() + 3600
-    chunk_sizes: list[int] = []
-
-    def fake_build(spots: list[object]) -> bytes:
-        chunk_sizes.append(len(spots))
-        return b"packet"
-
-    monkeypatch.setattr(client, "_build_ipfix_packet", fake_build)
-    monkeypatch.setattr(client, "_send_udp", lambda packet: None)
+    datagrams: list[bytes] = []
+    monkeypatch.setattr(client, "_send_udp", datagrams.append)
 
     for idx in range(170):
         await client.upload_decode(
@@ -361,7 +356,9 @@ async def test_psk_reporter_upload_splits_large_batches(
 
     await client._flush()
 
-    assert chunk_sizes == [80, 80, 10]
+    assert len(datagrams) > 2
+    assert all(len(packet) <= 1200 for packet in datagrams)
+    assert client._sequence_number == 170
 
 
 async def test_psk_reporter_upload_is_noop_when_disabled() -> None:

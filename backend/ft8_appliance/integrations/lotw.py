@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from ..util.adif import adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def baue_adif(qsos: list[Qso]) -> str:
             _feld("qso_date", f"{ts:%Y%m%d}"),
             _feld("time_on", f"{ts:%H%M%S}"),
             _feld("band", (q.band or "").strip().lower()),
-            _feld("mode", q.mode),
+            adif_mode(q.mode, _feld),
         ]
         zeilen.append(" ".join(t for t in teile if t) + " <eor>")
     return "\n".join(zeilen) + "\n"
@@ -114,9 +115,10 @@ def lies_status(stderr: str, code: int) -> tuple[str, int]:
     Prozess-Exitcode ist — deshalb hat die Statuszeile hier Vorrang, und
     der Exitcode ist nur der Rueckfall.
     """
-    treffer = _STATUS.search(stderr)
+    treffer = _STATUS.findall(stderr)
     if treffer:
-        return treffer.group(1), int(treffer.group(2))
+        meldung, status = treffer[-1]
+        return meldung, int(status)
     return (stderr.strip().splitlines() or ["ohne Meldung"])[-1][:200], code
 
 
@@ -168,6 +170,9 @@ async def upload(
                 stderr=asyncio.subprocess.PIPE, start_new_session=True,
             )
             _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.CancelledError:
+            await _beende_gruppe(proc)
+            raise
         except TimeoutError:
             # Bis 2026-11-14 liefen xvfb-run, Xvfb und tqsl nach dem Timeout
             # weiter, und der naechste Durchgang startete ein zweites tqsl

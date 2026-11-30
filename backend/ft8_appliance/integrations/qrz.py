@@ -77,21 +77,25 @@ class QrzClient(Integration):
         if cached is not None:
             return cached  # type: ignore[no-any-return]
 
-        if self._session_key is None:
+        for _ in range(2):
             try:
-                await self.session_login()
+                key = self._session_key or await self.session_login()
+                r = await self._get("", params={"s": key, "callsign": call})
             except Exception:
                 return None
-
-        try:
-            r = await self._get("", params={"s": self._session_key, "callsign": call})
-        except Exception:
-            return None
-
-        rec = _parse_callsign(r.text, call)
-        if rec is not None:
-            await self.cache.set(call, rec)
-        return rec
+            rec = _parse_callsign(r.text, call)
+            if rec is not None:
+                await self.cache.set(call, rec)
+                return rec
+            try:
+                session = ET.fromstring(r.text).find(f"{NS}Session")
+            except ET.ParseError:
+                return None
+            if session is None or session.findtext(f"{NS}Key"):
+                return None
+            if self._session_key == key:
+                self._session_key = None
+        return None
 
 
 # ---------------------------------------------------------------------------

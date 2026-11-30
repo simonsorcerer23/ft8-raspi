@@ -46,7 +46,7 @@ BYTES_PER_SAMPLE = 2  # int16
 # signal_seconds reicht (= Signal abgeschnitten). FT8: 79 Sym × 0.16 s,
 # FT4: 105 Sym × 0.048 s. (Sebastian 2026-06-11 — FT4-Log-Spam abstellen.)
 FT8_TX_SECONDS = 12.64
-FT4_TX_SECONDS = 4.48
+FT4_TX_SECONDS = 5.04
 
 log = logging.getLogger(__name__)
 
@@ -124,83 +124,42 @@ class SlotBuffer:
     ) -> SlotExtraction:
         """Cut a ``slot_seconds``-window starting at *slot_start_posix*.
 
-        Samples whose timestamp falls inside ``[start, start + slot_seconds)``
-        are emitted in order. Missing samples (gaps, late start) are
-        zero-padded at the *end* of the buffer.
-
-        Audit F6 v0.4.0: ``slot_seconds`` ist jetzt parametrisierbar
-        damit FT4 (7.5s) und FT8 (15s) den gleichen Buffer nutzen
-        koennen. Default = 15s = backward-compatible mit dem alten
-        Verhalten.
-
-        ``signal_seconds`` (optional): On-Air-TX-Dauer dieses Modes. Das
-        Zero-Pad sitzt am Slot-ENDE, das Signal am Slot-ANFANG — solange wir
-        mindestens ``signal_seconds`` erwischt haben, faellt das Padding in die
-        stille Inter-Slot-Lücke und ist HARMLOS (dann nur DEBUG statt WARNING).
-        Nur wenn das Padding ins Signal reicht, ist es ein echter Verlust →
-        WARNING. None = altes Verhalten (jedes Pad warnt).
+        Samples keep their timestamp-derived position inside the slot.
+        Missing samples stay zero at the gap. Overlapping chunks contribute
+        only the samples beyond those already copied.
         """
         target_samples = int(round(slot_seconds * SAMPLE_RATE_HZ))
-        slot_end_posix = slot_start_posix + slot_seconds
-
-        out = bytearray()
+        signal_samples = (round(signal_seconds * SAMPLE_RATE_HZ)
+                          if signal_seconds is not None else target_samples)
+        signal_samples = min(signal_samples, target_samples)
+        out = bytearray(target_samples * BYTES_PER_SAMPLE)
         out_samples = 0
+        signal_covered = 0
+        cursor = 0
         anchor_posix = slot_start_posix
-        anchor_found = False
 
         for chunk in self._schnappschuss():
-            chunk_samples = len(chunk.pcm) // BYTES_PER_SAMPLE
-            chunk_end = chunk.posix_start + chunk_samples / SAMPLE_RATE_HZ
-
-            # Skip chunks that ended before the slot starts
-            if chunk_end <= slot_start_posix:
-                continue
-            # Stop once we're past the slot end
-            if chunk.posix_start >= slot_end_posix:
+            position = round((chunk.posix_start - slot_start_posix) * SAMPLE_RATE_HZ)
+            length = len(chunk.pcm) // BYTES_PER_SAMPLE
+            start = max(position, cursor)
+            end = min(position + length, target_samples)
+            if start >= target_samples:
                 break
-
-            # Compute slice within this chunk that overlaps the slot
-            if chunk.posix_start < slot_start_posix:
-                skip_samples = int(round((slot_start_posix - chunk.posix_start) * SAMPLE_RATE_HZ))
-            else:
-                skip_samples = 0
-
-            # samples available from the start of the relevant slice
-            avail = chunk_samples - skip_samples
-
-            # samples we may still take to reach target_samples
-            need = target_samples - out_samples
-            take = min(avail, need)
-
-            if take <= 0:
+            if end <= start:
                 continue
+            begin_byte = (start - position) * BYTES_PER_SAMPLE
+            out[start * BYTES_PER_SAMPLE:end * BYTES_PER_SAMPLE] = (
+                chunk.pcm[begin_byte:(end - position) * BYTES_PER_SAMPLE]
+            )
+            if out_samples == 0:
+                anchor_posix = slot_start_posix + start / SAMPLE_RATE_HZ
+            out_samples += end - start
+            signal_covered += max(0, min(end, signal_samples) - start)
+            cursor = end
 
-            begin_byte = skip_samples * BYTES_PER_SAMPLE
-            end_byte = begin_byte + take * BYTES_PER_SAMPLE
-            out += chunk.pcm[begin_byte:end_byte]
-            out_samples += take
-
-            if not anchor_found:
-                anchor_posix = chunk.posix_start + skip_samples / SAMPLE_RATE_HZ
-                anchor_found = True
-
-            if out_samples >= target_samples:
-                break
-
-        # Zero-pad any missing tail (late start, gap, premature audio loss)
         missing = target_samples - out_samples
         if missing > 0:
-            out += b"\x00\x00" * missing
-            # Padding am Slot-Ende ist nur dann ein echter Verlust, wenn es VOR
-            # signal_seconds reicht (= Signal abgeschnitten). Fällt es in die
-            # stille Lücke nach der TX (typisch FT4: 4.48s TX in 7.5s Slot),
-            # nur DEBUG — sonst spammte FT4 jede 7.5s eine Warnung.
-            signal_samples = (
-                int(round(signal_seconds * SAMPLE_RATE_HZ))
-                if signal_seconds is not None
-                else target_samples
-            )
-            into_signal = out_samples < signal_samples
+            into_signal = signal_covered < signal_samples
             # Gar kein Ton im ganzen Slot heisst: keine Soundkarte, das Rig
             # ist aus. Dann genuegt eine Zeile alle zehn Minuten — in der
             # Nacht zum 11.10.2026 waren es 2553.

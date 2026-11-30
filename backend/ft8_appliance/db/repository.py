@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (BandNoise, BandwechselLog, Decode, Heard, PathPrediction, PickAttempt,
                      PickCandidate,
-                     PiWaermeLog, PskReporterIn, Qso, SolarLog, SwrLog,
+                     PiWaermeLog, PskReporterIn, Qso, RotorLog, SolarLog, SwrLog, Ft4ProbeLog,
                      VersorgungLog)
 
 
@@ -37,6 +37,8 @@ _TELEMETRY_TABLES = (
     (SolarLog, SolarLog.ts),
     (BandNoise, BandNoise.ts),
     (PathPrediction, PathPrediction.ts),
+    (RotorLog, RotorLog.ts),
+    (Ft4ProbeLog, Ft4ProbeLog.ts),
 )
 
 
@@ -60,24 +62,32 @@ async def insert_decode(session: AsyncSession, **fields: object) -> Decode:
 
 async def letzte_anruf_ergebnisse(
     session: AsyncSession, *, limit: int = 20,
+    user_callsign: str | None = None, include_unowned: bool = False,
 ) -> list[bool]:
     """Die Ausgaenge der letzten eigenen Anrufe, neueste zuerst.
 
     Fuer den Strict-Modus, dessen Fenster sonst jeden Neustart neu gefuellt
     werden muesste — bei 40 Neustarts auf 494 Anrufe wird es nie voll.
     """
-    res = await session.execute(
+    stmt = (
         select(PickAttempt.outcome)
         .where(PickAttempt.pick_kind == "cq")
         .where(PickAttempt.outcome.isnot(None))
         .order_by(PickAttempt.ts.desc())
         .limit(limit)
     )
+    if user_callsign is not None:
+        eigentuemer = PickAttempt.user_callsign == user_callsign
+        if include_unowned:
+            eigentuemer = or_(eigentuemer, PickAttempt.user_callsign.is_(None))
+        stmt = stmt.where(eigentuemer)
+    res = await session.execute(stmt)
     return [row[0] == "completed" for row in res.all()]
 
 
 async def offene_qsos(
     session: AsyncSession, *, minuten: int = 10,
+    user_callsign: str | None = None, include_unowned: bool = False,
 ) -> list[dict]:
     """Abbrueche der letzten Minuten, bei denen ein Rapport vorlag.
 
@@ -85,7 +95,7 @@ async def offene_qsos(
     dem Logeintrag die Angabe, und es waere kein gueltiges QSO.
     """
     grenze = datetime.now(UTC) - timedelta(minutes=minuten)
-    res = await session.execute(
+    stmt = (
         select(
             PickAttempt.target_call, PickAttempt.target_grid,
             PickAttempt.snr_db, PickAttempt.our_snr_received,
@@ -97,6 +107,12 @@ async def offene_qsos(
         .where(PickAttempt.ts >= grenze)
         .order_by(PickAttempt.ts.asc())
     )
+    if user_callsign is not None:
+        eigentuemer = PickAttempt.user_callsign == user_callsign
+        if include_unowned:
+            eigentuemer = or_(eigentuemer, PickAttempt.user_callsign.is_(None))
+        stmt = stmt.where(eigentuemer)
+    res = await session.execute(stmt)
     offen: list[dict] = []
     for call, grid, snr, our_snr, band, freq, ts in res.all():
         if not call:
@@ -112,6 +128,7 @@ async def offene_qsos(
 
 async def fehlversuche_je_call(
     session: AsyncSession, *, stunden: int = 6,
+    user_callsign: str | None = None, include_unowned: bool = False,
 ) -> dict[str, tuple[int, datetime]]:
     """Fehlgeschlagene Anrufe je Rufzeichen seit dem letzten Erfolg.
 
@@ -123,12 +140,18 @@ async def fehlversuche_je_call(
     Rueckgabe: ``{Rufzeichen: (Anzahl, letzter Versuch)}``.
     """
     grenze = datetime.now(UTC) - timedelta(hours=stunden)
-    res = await session.execute(
+    stmt = (
         select(PickAttempt.target_call, PickAttempt.outcome, PickAttempt.ts)
         .where(PickAttempt.pick_kind == "cq")
         .where(PickAttempt.ts >= grenze)
         .order_by(PickAttempt.ts.asc())
     )
+    if user_callsign is not None:
+        eigentuemer = PickAttempt.user_callsign == user_callsign
+        if include_unowned:
+            eigentuemer = or_(eigentuemer, PickAttempt.user_callsign.is_(None))
+        stmt = stmt.where(eigentuemer)
+    res = await session.execute(stmt)
     stand: dict[str, tuple[int, datetime]] = {}
     for call, ausgang, ts in res.all():
         if not call:

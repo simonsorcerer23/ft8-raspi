@@ -28,7 +28,10 @@ log = logging.getLogger(__name__)
 # FT8-Zeilen tragen "~", FT4-Zeilen "+" als Modus-Marker; hinter der Nachricht
 # kann eine AP-Kennung (a1..a6) oder ein Qualitaetswert stehen — die Nachricht
 # endet vor mindestens zwei Leerzeichen.
-_LINE = re.compile(r"^\d{6}\s+(-?\d+)\s+(-?[\d.]+)\s+(\d+)\s+[~+]\s+(.*?)(?:\s{2,}(.*))?\s*$")
+_LINE = re.compile(
+    r"^\d{6}\s+(-?\d+)\s+(-?[\d.]+)\s+(\d+)\s+[~+]\s+"
+    r"(.*?)(?:\s{2,}(\?\s*a[1-6]|a[1-6]|\?|[+-]?\d+[.]\d+))?\s*$"
+)
 _SAMPLE_RATE = 12000
 
 
@@ -42,10 +45,7 @@ def available() -> bool:
 
 def work_dir() -> Path:
     """tmpfs, wenn vorhanden — jede Sekunde 360 kB WAV auf die SD-Karte waere Unsinn."""
-    base = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
-    d = base / "ft8-jt9"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
 
 
 def parse_jt9_output(text: str, *, drop_uncertain: bool = True) -> list[ShimDecode]:
@@ -102,24 +102,18 @@ def run_jt9(pcm: bytes, *, depth: int = 2, timeout_s: float = 12.0, mode: str = 
     exe = jt9_path()
     if exe is None:
         return []
-    d = work_dir()
-    wav_path = d / ("slot_ft4.wav" if mode == "FT4" else "slot.wav")
-    with wave.open(str(wav_path), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(_SAMPLE_RATE)
-        w.writeframes(pcm)
-    cmd = build_cmd(exe, wav_path, d, depth=depth, mode=mode, my_call=my_call, my_grid=my_grid,
-                    his_call=his_call, his_grid=his_grid, ap_flags=ap_flags)
-    try:
-        # cwd auf das Arbeitsverzeichnis: jt9 legt "decoded.txt" immer im
-        # AKTUELLEN Verzeichnis ab, nicht unter -a. Ohne cwd landet die Datei
-        # im Repo-Checkout und blockiert dort das naechste "git checkout" des
-        # Self-Update (live erlebt 2026-09-08: Pi blieb auf v0.81.0 haengen).
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(d))
-    except subprocess.TimeoutExpired:
-        log.warning("jt9: Timeout nach %.0f s (Tiefe %d)", timeout_s, depth)
-        return []
-    if res.returncode != 0:
-        log.warning("jt9: rc=%s %s", res.returncode, (res.stderr or "")[:200])
-    return parse_jt9_output(res.stdout)
+    with tempfile.TemporaryDirectory(prefix="ft8-jt9-", dir=work_dir()) as tmp:
+        d = Path(tmp)
+        wav_path = d / ("slot_ft4.wav" if mode == "FT4" else "slot.wav")
+        with wave.open(str(wav_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(_SAMPLE_RATE)
+            w.writeframes(pcm)
+        cmd = build_cmd(exe, wav_path, d, depth=depth, mode=mode, my_call=my_call, my_grid=my_grid,
+                        his_call=his_call, his_grid=his_grid, ap_flags=ap_flags)
+        # jt9 places decoded.txt in its current directory, even with -a.
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=tmp)
+        if res.returncode != 0:
+            raise RuntimeError(f"jt9: rc={res.returncode}: {(res.stderr or '')[:200]}")
+        return parse_jt9_output(res.stdout)

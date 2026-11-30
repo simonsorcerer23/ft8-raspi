@@ -73,7 +73,7 @@ async def healthcheck(
     if chrony is None:
         sections["time"] = HealthSection(status="unknown", details={"note": "chrony not running"})
     else:
-        st = "ok" if abs(chrony.offset_s) < 0.5 else "fail"
+        st = "ok" if chrony.synchronisiert and abs(chrony.offset_s) < 0.5 else "fail"
         sections["time"] = HealthSection(
             status=st,
             details={
@@ -151,7 +151,7 @@ async def healthcheck(
         drift = getattr(metrics, "last_drift_samples", 0)
         decodes_per_min = metrics.decodes_per_min
         late_slot_count = getattr(metrics, "late_slot_count", 0)
-        if late_slot_count > 0:
+        if getattr(metrics, "last_slot_late", False):
             audio_status = "warn"
             drift_status = "late-slot pressure"
         elif abs(drift) > 200 and decodes_per_min <= 0:

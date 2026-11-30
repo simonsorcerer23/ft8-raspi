@@ -66,26 +66,25 @@ class HamQthClient(Integration):
         cached = await self.cache.get(call)
         if cached is not None:
             return cached  # type: ignore[no-any-return]
-        if self._session_id is None:
+        for _ in range(2):
             try:
-                await self.session_login()
+                session = self._session_id or await self.session_login()
+                r = await self._get(
+                    HAMQTH_URL,
+                    params={"id": session, "callsign": call, "prg": "ft8-appliance"},
+                )
+                root = ET.fromstring(r.text)
             except Exception:
                 return None
-        try:
-            r = await self._get(
-                HAMQTH_URL,
-                params={"id": self._session_id, "callsign": call, "prg": "ft8-appliance"},
-            )
-        except Exception:
-            return None
-
-        try:
-            root = ET.fromstring(r.text)
-        except ET.ParseError:
-            return None
-
-        sr = root.find(f"{NS}search")
-        if sr is None:
+            sr = root.find(f"{NS}search")
+            if sr is not None:
+                break
+            fehler = root.findtext(f"{NS}session/{NS}error") or ""
+            if "session does not exist or expired" not in fehler.lower():
+                return None
+            if self._session_id == session:
+                self._session_id = None
+        else:
             return None
 
         def f(tag: str) -> str | None:

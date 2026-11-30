@@ -25,9 +25,8 @@ router = APIRouter()
 async def stream_decodes(
     request: Request, orch: Orchestrator = Depends(get_orchestrator)
 ) -> EventSourceResponse:
-    queue = orch.subscribe_decodes()
-
     async def gen() -> AsyncIterator[dict[str, str]]:
+        queue = orch.subscribe_decodes()
         try:
             while True:
                 if await request.is_disconnected():
@@ -73,11 +72,11 @@ async def stream_decodes(
 async def stream_status(
     request: Request, orch: Orchestrator = Depends(get_orchestrator)
 ) -> EventSourceResponse:
-    queue = orch.subscribe_status()
     # Language is fixed at connect time (EventSource can't change headers).
     lang = ui_lang(request)
 
     async def gen() -> AsyncIterator[dict[str, str]]:
+        queue = orch.subscribe_status()
         try:
             while True:
                 if await request.is_disconnected():

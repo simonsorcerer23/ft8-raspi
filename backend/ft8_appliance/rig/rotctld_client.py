@@ -67,7 +67,8 @@ class RotctldClient:
                         if text.startswith("RPRT"):
                             break
                     return out
-                except RotctldFehler:
+                except (asyncio.CancelledError, RotctldFehler):
+                    await self.close()
                     raise
                 except Exception:
                     await self.close()
@@ -84,7 +85,11 @@ class RotctldClient:
             raise RotctldFehler(f"unlesbare Position: {zeilen!r}") from exc
 
     async def drehe_auf(self, azimut: float) -> None:
-        await self._befehl(f"P {float(azimut):.1f} 0", 1)
+        antwort = await self._befehl(f"P {float(azimut):.1f} 0", 1)
+        if antwort != ["RPRT 0"]:
+            raise RotctldFehler(f"Drehbefehl nicht bestaetigt: {antwort!r}")
 
     async def stopp(self) -> None:
-        await self._befehl("S", 1)
+        antwort = await self._befehl("S", 1)
+        if antwort != ["RPRT 0"]:
+            raise RotctldFehler(f"Stopp nicht bestaetigt: {antwort!r}")

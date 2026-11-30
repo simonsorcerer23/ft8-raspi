@@ -20,7 +20,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from ..audio.slot_sync import SlotBuffer, SlotExtraction
@@ -35,6 +35,19 @@ from .ft8_native import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _decode_with_ldpc(decoder, pcm: bytes, factor: int) -> list[ShimDecode]:
+    from .ft8_native import lib
+
+    if lib is None:
+        return decoder(pcm)
+    vorher = lib.ft8_shim_get_ldpc_factor()
+    lib.ft8_shim_set_ldpc_factor(factor)
+    try:
+        return decoder(pcm)
+    finally:
+        lib.ft8_shim_set_ldpc_factor(vorher)
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +91,23 @@ class ParsedMessage:
     cq_directed: str | None = None
 
 
+def _dxpedition_teile(text: str) -> tuple[str, ...]:
+    """Ein Frame kann RR73 fuer einen Partner und einen Rapport fuer den naechsten tragen."""
+    erstes, trennung, zweites = text.partition(";")
+    if not trennung:
+        return (text,)
+    alter_partner = erstes.split()
+    neuer_partner = zweites.split()
+    if (len(alter_partner) != 2 or alter_partner[1] != "RR73"
+            or len(neuer_partner) != 3 or not _SIGNAL_REPORT_RE.fullmatch(neuer_partner[2])):
+        return (text,)
+    sender = neuer_partner[1]
+    if not (sender.startswith("<") and sender.endswith(">") and _is_callsign_like(sender[1:-1])
+            and _is_callsign_like(alter_partner[0]) and _is_callsign_like(neuer_partner[0])):
+        return (text,)
+    return (f"{alter_partner[0]} {sender} RR73", " ".join(neuer_partner))
+
+
 def parse_message(text: str) -> ParsedMessage:
     """Best-effort parser for the common FT8 message shapes.
 
@@ -96,7 +126,7 @@ def parse_message(text: str) -> ParsedMessage:
     Callsign-Felder weitergeleitet damit Junk nicht in der worked-Liste
     landet — call_from/call_to bleiben None.
     """
-    tokens = text.strip().split()
+    tokens = _dxpedition_teile(text)[-1].strip().split()
     if not tokens:
         return ParsedMessage(None, None, None, None, False, is_freetext=False)
 
@@ -126,8 +156,8 @@ def parse_message(text: str) -> ParsedMessage:
         directed: str | None = None
         if (
             len(rest) >= 2
-            and rest[0].isalpha()
-            and rest[0] != "CQ"
+            and (rest[0].isalpha() and rest[0] != "CQ" or
+                 re.fullmatch(r"[0-9]{3}", rest[0]) is not None)
         ):
             directed = rest[0].upper()
             rest = rest[1:]
@@ -161,6 +191,8 @@ def parse_message(text: str) -> ParsedMessage:
                 report = tail
             elif _GRID_RE.fullmatch(tail):
                 grid = tail
+            elif tail == "R" and len(tokens) >= 4 and _GRID_RE.fullmatch(tokens[3]):
+                grid = tokens[3]
         return ParsedMessage(
             call_from=call_from, call_to=call_to, grid=grid, report=report, is_cq=False
         )
@@ -193,6 +225,7 @@ class DecodePipelineMetrics:
     last_decode_duration_s: float = 0.0
     max_decode_duration_s: float = 0.0
     recent_durations_s: list[float] = field(default_factory=list)
+    last_slot_late: bool = False
     late_slot_count: int = 0  # mehr als 80% der Slot-Laenge
     # Zweistufiger Decoder (2026-09-06): Stufe 2 laeuft nach der
     # TX-Entscheidung. Was sie zusaetzlich fand, wie lange sie brauchte,
@@ -381,21 +414,23 @@ class DecodePipeline:
         # Mode-aware Slot-Window + Decoder-Funktion (Audit F6 v0.4.0).
         # v0.6.0 Phase C: FT8-Pfad waehlt Decoder-Variante via decoder_mode.
         # FT4 hat keine Deep-Variante (FT4-Decoder ist eigene C-Funktion).
-        if self.mode == "FT4":
+        mode = self.mode
+        decoder_mode = self.decoder_mode
+        if mode == "FT4":
             slot_seconds = FT4_SLOT_SECONDS
             signal_seconds = FT4_TX_SECONDS
             # v0.8.0 Build I: FT4 mode-aware. Bei deep/multi/extreme
             # nutzt die v2-Variante des FT4-Shim (osr=4, kein Subtract).
-            if self.decoder_mode in ("deep", "multi", "extreme"):
-                _mode = self.decoder_mode
+            if decoder_mode in ("deep", "multi", "extreme"):
+                _mode = decoder_mode
                 decoder = lambda pcm: decode_slot_ft4_v2(pcm, mode=_mode)  # noqa: E731
             else:
                 decoder = decode_slot_ft4
         else:
             slot_seconds = SLOT_SECONDS
             signal_seconds = FT8_TX_SECONDS
-            if self.decoder_mode in ("deep", "multi", "extreme"):
-                _mode = self.decoder_mode
+            if decoder_mode in ("deep", "multi", "extreme"):
+                _mode = decoder_mode
                 decoder = lambda pcm: decode_slot_v2(pcm, mode=_mode)  # noqa: E731
             else:
                 decoder = decode_slot
@@ -403,7 +438,7 @@ class DecodePipeline:
         # Warte kurz damit die letzten Audio-Frames die Capture-Pipeline
         # erreichen — sonst zero-padden wir das Slot-Ende und der
         # Decoder sieht Stummheit wo eigentlich noch FT8-Symbole sind.
-        if self.extract_delay_s > 0:
+        if self.extract_delay_s > 0 and not vorab:
             await asyncio.sleep(self.extract_delay_s)
         slot_start_posix = tick.posix - slot_seconds
         # v0.8.0 Build B: DT-Auto-Kalibrierung anwenden. Positive
@@ -414,7 +449,8 @@ class DecodePipeline:
         extraction = self.slot_buffer.extract_slot(
             slot_start_posix, slot_seconds=slot_seconds, signal_seconds=signal_seconds
         )
-        self.metrics.last_drift_samples = extraction.drift_samples
+        if not vorab:
+            self.metrics.last_drift_samples = extraction.drift_samples
 
         # v0.7.0 Build 3: Auto-Notch — wenn Detector aktive QRM-Linien
         # gefunden hat, strippe sie aus dem Slot bevor Decoder drueber
@@ -443,7 +479,8 @@ class DecodePipeline:
         # Pi-5-Power-Mode: bei CPU-Reserve hoeher (mehr Iter, mehr
         # marginal-decodes), bei CPU-Druck niedriger (Slot-Drop-Schutz).
         # Basis: avg_decode_duration_s relativ zur Slot-Laenge.
-        if self.metrics.recent_durations_s:
+        factor = int(round(self.ldpc_factor * 100))
+        if self.metrics.recent_durations_s and not vorab:
             avg_load = self.metrics.avg_decode_duration_s / max(slot_seconds, 1)
             if avg_load < 0.15:    # <15% Slot-Last → CPU-frei
                 factor = 200       # 2x Iter
@@ -459,13 +496,9 @@ class DecodePipeline:
             # regelt die niedrige Last auf 200 % hoch und macht genau den
             # Pass langsamer, der den Sendestart bestimmt — die Messreihe
             # zeigt fuer mehr LDPC-Iterationen ohnehin null Zugewinn.
-            if not self.two_stage and self.decoder_mode in ("deep", "multi", "extreme"):
+            if not self.two_stage and decoder_mode in ("deep", "multi", "extreme"):
                 factor = min(factor, int(self.late_ldpc_pct))
-            try:
-                from .ft8_native import lib as _ft8_lib
-                _ft8_lib.ft8_shim_set_ldpc_factor(factor)
-            except Exception:
-                pass
+            self.ldpc_factor = factor / 100
 
         # Zweistufig: Stufe 1 ist immer der schnelle Standard-Pass, der
         # gewaehlte Modus laeuft als Stufe 2 nebenher (siehe two_stage).
@@ -473,17 +506,17 @@ class DecodePipeline:
         if (
             self.two_stage
             and self.late_pass_sink is not None
-            and self.decoder_mode in ("deep", "multi", "extreme")
+            and decoder_mode in ("deep", "multi", "extreme")
         ):
             late_decoder = decoder
-            decoder = decode_slot_ft4 if self.mode == "FT4" else decode_slot
+            decoder = decode_slot_ft4 if mode == "FT4" else decode_slot
 
         loop = asyncio.get_running_loop()
         # v0.6.0 Phase A1: Timing-Messung — kann der Decoder den Slot halten?
         import time as _time
         t0 = _time.monotonic()
         try:
-            raw = await loop.run_in_executor(None, decoder, pcm_for_decode)
+            raw = await loop.run_in_executor(None, _decode_with_ldpc, decoder, pcm_for_decode, factor)
         except Exception as exc:
             log.warning("%s decode_slot failed for tick %s: %s", self.mode, tick.index, exc)
             return []
@@ -513,28 +546,30 @@ class DecodePipeline:
         # Bei FT4: >6s von 7.5s. Pi 5 sollte unter 1s bleiben, Pi 4
         # 1-3s. Wenn wir Richtung 80%+ kriechen, ist die CPU am Limit
         # und ggf. der naechste Slot wird verpasst.
-        late_threshold_s = 0.8 * slot_seconds
-        if duration_s > late_threshold_s:
-            self.metrics.late_slot_count += 1
-            self._consecutive_late_slots += 1
-            log.warning(
-                "%s decoder LATE: %.2fs (>%.0f%% von %ds Slot) — CPU am Limit?",
-                self.mode, duration_s, late_threshold_s / slot_seconds * 100,
-                slot_seconds,
-            )
-            # CPU-adaptive (Phase C): wenn 3+ Slots in Folge late UND
-            # wir laufen im teureren Modus, automatisch zurueck zu
-            # standard. Verhindert Slot-Drops bei wechselnder CPU-Last.
-            if self._consecutive_late_slots >= 3 and self.decoder_mode in (
-                "deep", "multi", "extreme",
-            ):
+        if not vorab:
+            late_threshold_s = 0.8 * slot_seconds
+            self.metrics.last_slot_late = duration_s > late_threshold_s
+            if self.metrics.last_slot_late:
+                self.metrics.late_slot_count += 1
+                self._consecutive_late_slots += 1
                 log.warning(
-                    "decoder auto-fallback: %s → standard (3+ late slots)",
-                    self.decoder_mode,
+                    "%s decoder LATE: %.2fs (>%.0f%% von %ds Slot) — CPU am Limit?",
+                    self.mode, duration_s, late_threshold_s / slot_seconds * 100,
+                    slot_seconds,
                 )
-                self.decoder_mode = "standard"
-        else:
-            self._consecutive_late_slots = 0
+                # CPU-adaptive (Phase C): wenn 3+ Slots in Folge late UND
+                # wir laufen im teureren Modus, automatisch zurueck zu
+                # standard. Verhindert Slot-Drops bei wechselnder CPU-Last.
+                if self._consecutive_late_slots >= 3 and self.decoder_mode in (
+                    "deep", "multi", "extreme",
+                ):
+                    log.warning(
+                        "decoder auto-fallback: %s → standard (3+ late slots)",
+                        self.decoder_mode,
+                    )
+                    self.decoder_mode = "standard"
+            else:
+                self._consecutive_late_slots = 0
 
         # Live-Band-Resolve (Sebastian v0.5.1): falls Resolver konfiguriert,
         # nimm den aktuellen Wert aus dem Rig-Snapshot. None-Fallback auf
@@ -549,7 +584,7 @@ class DecodePipeline:
             except Exception as exc:
                 log.debug("band_resolver failed: %s, fallback band_hint=%s", exc, self.band_hint)
 
-        out = [_to_decoded_msg(r, tick, band_for_decodes, stufe=1) for r in raw]
+        out = _ausgabe_decodes(raw, tick, band_for_decodes, stufe=1)
         if vorab:
             # Stufe 2 und jt9 laufen am regulaeren Durchgang — hier nicht.
             self.metrics.vorab_dauer_s = round(duration_s, 3)
@@ -563,11 +598,11 @@ class DecodePipeline:
         if (
             self.jt9_enabled
             and self.late_pass_sink is not None
-            and (self.mode != "FT4" or self.jt9_ft4)
+            and (mode != "FT4" or self.jt9_ft4)
         ):
             from . import jt9 as _jt9
             if _jt9.available():
-                self._schedule_jt9(pcm_for_decode, tick, band_for_decodes, raw, slot_seconds)
+                self._schedule_jt9(pcm_for_decode, tick, band_for_decodes, raw, slot_seconds, mode)
         return out
 
     # ------------------------------------------------------------ Stufe 2
@@ -592,19 +627,19 @@ class DecodePipeline:
 
     def _schedule_jt9(
         self, pcm: bytes, tick: SlotTick, band: str,
-        fast_raw: list[ShimDecode], slot_seconds: float,
+        fast_raw: list[ShimDecode], slot_seconds: float, mode: str,
     ) -> None:
         if self._jt9_task is not None and not self._jt9_task.done():
             self.metrics.jt9_skipped += 1
             return
         self._jt9_task = asyncio.get_running_loop().create_task(
-            self._run_jt9(pcm, tick, band, fast_raw, slot_seconds),
+            self._run_jt9(pcm, tick, band, fast_raw, slot_seconds, mode),
             name=f"decode-jt9-{tick.index}",
         )
 
     async def _run_jt9(
         self, pcm: bytes, tick: SlotTick, band: str,
-        fast_raw: list[ShimDecode], slot_seconds: float,
+        fast_raw: list[ShimDecode], slot_seconds: float, mode: str,
     ) -> None:
         import time as _time
 
@@ -612,7 +647,7 @@ class DecodePipeline:
         loop = asyncio.get_running_loop()
         t0 = _time.monotonic()
         depth = int(self.jt9_depth)
-        if self.jt9_depth_boost and t0 >= self._jt9_boost_blocked_until and self.mode != "FT4":
+        if self.jt9_depth_boost and t0 >= self._jt9_boost_blocked_until and mode != "FT4":
             depth = 3
         timeout_s = float(self.jt9_timeout_s) if depth < 3 else max(float(self.jt9_timeout_s), 2.0 * slot_seconds - 3.0)
         my_call = self.jt9_my_call if self.jt9_ap else None
@@ -623,7 +658,7 @@ class DecodePipeline:
         try:
             raw = await loop.run_in_executor(
                 self._jt9_executor,
-                lambda: _jt9.run_jt9(pcm, depth=depth, timeout_s=timeout_s, mode=self.mode,
+                lambda: _jt9.run_jt9(pcm, depth=depth, timeout_s=timeout_s, mode=mode,
                                      my_call=my_call, my_grid=my_grid, his_call=his_call,
                                      his_grid=his_grid, ap_flags=ap_flags),
             )
@@ -646,7 +681,7 @@ class DecodePipeline:
             log.warning("jt9 brauchte %.1f s (Slot %.0f s) — Tiefe %d zu teuer?", duration_s, slot_seconds, depth)
         if not new or self.late_pass_sink is None:
             return
-        msgs = [_to_decoded_msg(r, tick, band, late=True, stufe=3) for r in new]
+        msgs = _ausgabe_decodes(new, tick, band, stufe=3)
         log.info("decoder Stufe 3 (jt9, Tiefe %d): +%d Decodes fuer Slot %d", depth, len(msgs), tick.index)
         try:
             await self.late_pass_sink(msgs, tick)
@@ -670,26 +705,11 @@ class DecodePipeline:
         loop = asyncio.get_running_loop()
         t0 = _time.monotonic()
 
-        def _late_call() -> list[ShimDecode]:
-            # Stufe 2 darf teurer sein: eigener LDPC-Faktor, danach zurueck
-            # auf den adaptiven Wert von Stufe 1. Laeuft im Late-Thread;
-            # Stufe 1 des naechsten Slots kommt erst ~12 s spaeter.
-            try:
-                from .ft8_native import lib as _ft8_lib
-                _ft8_lib.ft8_shim_set_ldpc_factor(int(self.late_ldpc_pct))
-            except Exception:
-                _ft8_lib = None
-            try:
-                return late_decoder(pcm)
-            finally:
-                if _ft8_lib is not None:
-                    try:
-                        _ft8_lib.ft8_shim_set_ldpc_factor(int(round(self.ldpc_factor * 100)))
-                    except Exception:
-                        pass
-
         try:
-            raw = await loop.run_in_executor(self._late_executor, _late_call)
+            raw = await loop.run_in_executor(
+                self._late_executor, _decode_with_ldpc, late_decoder, pcm,
+                int(self.late_ldpc_pct),
+            )
         except Exception as exc:
             log.warning("%s late pass failed for tick %s: %s", self.mode, tick.index, exc)
             return
@@ -708,7 +728,7 @@ class DecodePipeline:
             self._late_overruns = 0
         if not new or self.late_pass_sink is None:
             return
-        msgs = [_to_decoded_msg(r, tick, band, late=True, stufe=2) for r in new]
+        msgs = _ausgabe_decodes(new, tick, band, stufe=2)
         # 2026-09-09: Stufe hier protokollieren, nicht im Sink. Stufe 2 und
         # jt9 laufen beide ueber late_pass_sink; die Meldung dort sagte
         # darum immer "Stufe 2" — auch fuer jt9-Funde, auch wenn Stufe 2
@@ -719,6 +739,16 @@ class DecodePipeline:
             await self.late_pass_sink(msgs, tick)
         except Exception as exc:
             log.warning("late_pass_sink failed for tick %s: %s", tick.index, exc)
+
+
+def _ausgabe_decodes(
+    raw: list[ShimDecode], tick: SlotTick, band: str, *, stufe: int,
+) -> list[DecodedMsg]:
+    return [
+        _to_decoded_msg(replace(r, message=text), tick, band, late=stufe > 1, stufe=stufe)
+        for r in raw
+        for text in _dxpedition_teile(r.message)
+    ]
 
 
 def _to_decoded_msg(

@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ..util.adif import adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -78,7 +79,7 @@ def _qso_to_adif(qso: Qso, my_call: str) -> str:
         fld("time_on", qso_time),
         fld("band", qso.band),
         fld("freq", f"{qso.freq_hz / 1_000_000:.4f}"),  # MHz
-        fld("mode", qso.mode),
+        adif_mode(qso.mode, fld),
         fld("station_callsign", station_call),
         fld("operator", my_call),
     ]
@@ -190,7 +191,7 @@ def _qsos_to_adif(qsos: list[Qso], my_call: str) -> str:
     """
     records = [_qso_to_adif(q, my_call) for q in qsos]
     header = (
-        "FT8 Raspi Appliance — Bulk-Upload\n"
+        "FT8 Raspi Appliance - Bulk-Upload\n"
         "<adif_ver:5>3.1.4<programid:19>ft8-raspi-appliance<eoh>\n"
     )
     return header + "\n".join(records) + "\n"

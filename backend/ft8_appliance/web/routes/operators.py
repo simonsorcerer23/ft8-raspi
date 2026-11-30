@@ -106,7 +106,7 @@ def _to_out(op: OperatorConfig, active: str) -> OperatorOut:
         has_eqsl_credentials=bool(op.eqsl_user and op.eqsl_password),
         eqsl_qth_nickname=op.eqsl_qth_nickname,
         lotw_station_location=op.lotw_station_location,
-        has_lotw_setup=bool(op.lotw_station_location),
+        has_lotw_setup=bool(op.lotw_station_location or op.lotw_station_locations),
         is_active=(op.callsign == active),
         station_logbooks=sorted(op.qrz_logbooks.keys()),
         lotw_station_locations=dict(sorted(op.lotw_station_locations.items())),
@@ -248,33 +248,40 @@ async def create_operator(
     /operators/select da. Trennung damit man Profile vorbereiten kann
     ohne den laufenden Betrieb zu stoeren.
     """
-    try:
-        new_op = OperatorConfig(
-            callsign=payload.callsign,
-            default_locator=payload.default_locator,
-            default_power_w=payload.default_power_w,
-            license_class=payload.license_class,
-            qrz_user=payload.qrz_user,
-            qrz_password=payload.qrz_password,
-            qrz_logbook_api_key=payload.qrz_logbook_api_key,
-            clublog_email=payload.clublog_email,
-            clublog_app_password=payload.clublog_app_password,
-            clublog_api_key=payload.clublog_api_key,
+    async with orch._config_rmw_lock:
+        try:
+            new_op = OperatorConfig(
+                callsign=payload.callsign,
+                default_locator=payload.default_locator,
+                default_power_w=payload.default_power_w,
+                license_class=payload.license_class,
+                qrz_user=payload.qrz_user,
+                qrz_password=payload.qrz_password,
+                qrz_logbook_api_key=payload.qrz_logbook_api_key,
+                clublog_email=payload.clublog_email,
+                clublog_app_password=payload.clublog_app_password,
+                clublog_api_key=payload.clublog_api_key,
+                eqsl_user=payload.eqsl_user,
+                eqsl_password=payload.eqsl_password,
+                eqsl_qth_nickname=payload.eqsl_qth_nickname,
+                lotw_station_location=payload.lotw_station_location,
+                lotw_cert_password=payload.lotw_cert_password,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"invalid operator: {exc}")
+        existing = {op.callsign for op in orch.config.operators}
+        if new_op.callsign in existing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"operator {new_op.callsign} existiert bereits",
+            )
+        orch.config.operators.append(new_op)
+        await orch._persist_config_locked()
+        orch._starte_logbuch_uploads_falls_noetig()
+        return CreateOperatorResponse(
+            ok=True,
+            operator=_to_out(new_op, orch.config.active_callsign or ""),
         )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"invalid operator: {exc}")
-    existing = {op.callsign for op in orch.config.operators}
-    if new_op.callsign in existing:
-        raise HTTPException(
-            status_code=409,
-            detail=f"operator {new_op.callsign} existiert bereits",
-        )
-    orch.config.operators.append(new_op)
-    await orch.persist_config()
-    return CreateOperatorResponse(
-        ok=True,
-        operator=_to_out(new_op, orch.config.active_callsign or ""),
-    )
 
 
 class DeleteOperatorResponse(BaseModel):
@@ -307,44 +314,45 @@ async def delete_operator(
     3. Der letzte Operator kann nicht geloescht werden — der Pi
        braucht mindestens einen.
     """
-    target = callsign.upper().strip()
-    cfg = orch.config
-    if target == (cfg.active_callsign or ""):
-        raise HTTPException(
-            status_code=400,
-            detail="Aktiver Operator kann nicht geloescht werden — vorher wechseln.",
-        )
-    matching = [op for op in cfg.operators if op.callsign == target]
-    if not matching:
-        raise HTTPException(status_code=404, detail=f"unknown callsign {target!r}")
-    if len(cfg.operators) <= 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Letzter Operator kann nicht geloescht werden.",
-        )
-    async with session_scope() as s:
-        qso_count = (await s.execute(
-            select(func.count()).select_from(Qso)
-            .where(Qso.user_callsign == target)
-        )).scalar_one()
-    if qso_count > 0 and not force:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"{target} hat {qso_count} QSOs in der DB. "
-                "Loeschen verwaist die Zeilen (sie bleiben erhalten, werden aber "
-                "nicht mehr hochgeladen) — sende force=true wenn das ok ist."
-            ),
-        )
-    if qso_count > 0:
-        log.warning(
-            "Operator %s geloescht (force): %d QSO-Zeilen bleiben ohne Profil in der "
-            "DB — Upload-Drains ueberspringen sie, bis das Profil wieder existiert",
-            target, qso_count,
-        )
-    cfg.operators = [op for op in cfg.operators if op.callsign != target]
-    await orch.persist_config()
-    return DeleteOperatorResponse(ok=True, deleted=target, orphaned_qsos=qso_count)
+    async with orch._config_rmw_lock:
+        target = callsign.upper().strip()
+        cfg = orch.config
+        if target == (cfg.active_callsign or ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Aktiver Operator kann nicht geloescht werden — vorher wechseln.",
+            )
+        matching = [op for op in cfg.operators if op.callsign == target]
+        if not matching:
+            raise HTTPException(status_code=404, detail=f"unknown callsign {target!r}")
+        if len(cfg.operators) <= 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Letzter Operator kann nicht geloescht werden.",
+            )
+        async with session_scope() as s:
+            qso_count = (await s.execute(
+                select(func.count()).select_from(Qso)
+                .where(Qso.user_callsign == target)
+            )).scalar_one()
+        if qso_count > 0 and not force:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{target} hat {qso_count} QSOs in der DB. "
+                    "Loeschen verwaist die Zeilen (sie bleiben erhalten, werden aber "
+                    "nicht mehr hochgeladen) — sende force=true wenn das ok ist."
+                ),
+            )
+        if qso_count > 0:
+            log.warning(
+                "Operator %s geloescht (force): %d QSO-Zeilen bleiben ohne Profil in der "
+                "DB — Upload-Drains ueberspringen sie, bis das Profil wieder existiert",
+                target, qso_count,
+            )
+        cfg.operators = [op for op in cfg.operators if op.callsign != target]
+        await orch._persist_config_locked()
+        return DeleteOperatorResponse(ok=True, deleted=target, orphaned_qsos=qso_count)
 
 
 class UpdateOperatorRequest(BaseModel):
@@ -402,31 +410,33 @@ async def update_operator(
     Operator, werden die globalen Integrations sofort neu aufgebaut,
     damit der Upload nicht bis zum Neustart aufs alte Konto laeuft.
     """
-    op = _resolve_person(orch, callsign)
-    changes = payload.model_dump(exclude_unset=True)
-    if not changes:
-        raise HTTPException(status_code=400, detail="keine Felder zum Aendern")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        changes = payload.model_dump(exclude_unset=True)
+        if not changes:
+            raise HTTPException(status_code=400, detail="keine Felder zum Aendern")
 
-    patched = op.model_copy(deep=True)
-    for name, value in changes.items():
-        if isinstance(value, str):
-            value = value.strip() or None
-        if value is None and name not in _NULLABLE_OPERATOR_FIELDS:
-            continue  # explizites null auf einem Pflichtfeld = "nicht anfassen"
-        setattr(patched, name, value)
-    try:
-        # Ueber das Modell revalidieren, damit z.B. das Locator-Regex
-        # greift — setattr allein validiert bei Pydantic v2 nicht.
-        validated = OperatorConfig.model_validate(patched.model_dump())
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"invalid operator: {exc}")
+        patched = op.model_copy(deep=True)
+        for name, value in changes.items():
+            if isinstance(value, str):
+                value = value.strip() or None
+            if value is None and name not in _NULLABLE_OPERATOR_FIELDS:
+                continue  # explizites null auf einem Pflichtfeld = "nicht anfassen"
+            setattr(patched, name, value)
+        try:
+            # Ueber das Modell revalidieren, damit z.B. das Locator-Regex
+            # greift — setattr allein validiert bei Pydantic v2 nicht.
+            validated = OperatorConfig.model_validate(patched.model_dump())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"invalid operator: {exc}")
 
-    idx = orch.config.operators.index(op)
-    orch.config.operators[idx] = validated
-    await orch.persist_config()
-    if validated.callsign == (orch.config.active_callsign or ""):
-        orch.reload_active_operator_integrations()
-    return _to_out(validated, orch.config.active_callsign or "")
+        idx = orch.config.operators.index(op)
+        orch.config.operators[idx] = validated
+        await orch._persist_config_locked()
+        orch._starte_logbuch_uploads_falls_noetig()
+        if validated.callsign == (orch.config.active_callsign or ""):
+            orch.reload_active_operator_integrations()
+        return _to_out(validated, orch.config.active_callsign or "")
 
 
 # ---------------------------------------------------------------------------
@@ -480,15 +490,17 @@ async def upsert_station_logbook(
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
     """QRZ-Logbook-Key fuer einen Sende-Call setzen/aktualisieren."""
-    op = _resolve_person(orch, callsign)
-    call = payload.on_air_call.upper().strip()
-    key = payload.qrz_logbook_api_key.strip()
-    if not call or not key:
-        raise HTTPException(status_code=400, detail="on_air_call und Key noetig")
-    op.qrz_logbooks = {**op.qrz_logbooks, call: key}
-    orch.vergiss_ohne_einrichtung("QRZ", op.callsign, call)
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = payload.on_air_call.upper().strip()
+        key = payload.qrz_logbook_api_key.strip()
+        if not call or not key:
+            raise HTTPException(status_code=400, detail="on_air_call und Key noetig")
+        op.qrz_logbooks = {**op.qrz_logbooks, call: key}
+        orch.vergiss_ohne_einrichtung("QRZ", op.callsign, call)
+        await orch._persist_config_locked()
+        orch._starte_logbuch_uploads_falls_noetig()
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.put("/operators/{callsign}/lotw-location", response_model=OperatorOut)
@@ -503,22 +515,23 @@ async def upsert_lotw_location(
     wird das hier nicht, TQSL meldet einen unbekannten Namen beim
     naechsten Upload als harten Fehler.
     """
-    op = _resolve_person(orch, callsign)
-    call = payload.on_air_call.upper().strip()
-    ort = payload.station_location.strip()
-    if not call or not ort:
-        raise HTTPException(status_code=400,
-                            detail="on_air_call und station_location noetig")
-    if call == op.callsign:
-        # Der Heimat-Call hat sein eigenes Feld; zwei Quellen fuer
-        # dieselbe Angabe waeren eine Fehlerquelle.
-        op.lotw_station_location = ort
-    else:
-        op.lotw_station_locations = {**op.lotw_station_locations, call: ort}
-    orch.vergiss_ohne_einrichtung("LoTW", op.callsign, call)
-    await orch.persist_config()
-    orch.starte_lotw_loop_falls_noetig("LoTW-Station-Location gesetzt")
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = payload.on_air_call.upper().strip()
+        ort = payload.station_location.strip()
+        if not call or not ort:
+            raise HTTPException(status_code=400,
+                                detail="on_air_call und station_location noetig")
+        if call == op.callsign:
+            # Der Heimat-Call hat sein eigenes Feld; zwei Quellen fuer
+            # dieselbe Angabe waeren eine Fehlerquelle.
+            op.lotw_station_location = ort
+        else:
+            op.lotw_station_locations = {**op.lotw_station_locations, call: ort}
+        orch.vergiss_ohne_einrichtung("LoTW", op.callsign, call)
+        await orch._persist_config_locked()
+        orch.starte_lotw_loop_falls_noetig("LoTW-Station-Location gesetzt")
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.delete("/operators/{callsign}/lotw-location", response_model=OperatorOut)
@@ -528,13 +541,14 @@ async def delete_lotw_location(
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
     """Eine Station-Location-Zuordnung entfernen."""
-    op = _resolve_person(orch, callsign)
-    call = on_air_call.upper().strip()
-    op.lotw_station_locations = {
-        k: v for k, v in op.lotw_station_locations.items() if k != call
-    }
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = on_air_call.upper().strip()
+        op.lotw_station_locations = {
+            k: v for k, v in op.lotw_station_locations.items() if k != call
+        }
+        await orch._persist_config_locked()
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.delete("/operators/{callsign}/logbook", response_model=OperatorOut)
@@ -544,11 +558,12 @@ async def delete_station_logbook(
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
     """Einen Sende-Call-Logbook-Eintrag entfernen."""
-    op = _resolve_person(orch, callsign)
-    call = on_air_call.upper().strip()
-    op.qrz_logbooks = {k: v for k, v in op.qrz_logbooks.items() if k != call}
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = on_air_call.upper().strip()
+        op.qrz_logbooks = {k: v for k, v in op.qrz_logbooks.items() if k != call}
+        await orch._persist_config_locked()
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 # ---------------------------------------------------------------------------
@@ -562,12 +577,13 @@ async def add_clublog_rufzeichen(
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
     """Einen Sende-Call eintragen, der in Club Log unter Settings → Callsigns angelegt ist."""
-    op = _resolve_person(orch, callsign)
-    call = _abweichender_call(op, payload.on_air_call)
-    op.clublog_rufzeichen = sorted({*op.clublog_rufzeichen, call})
-    orch.vergiss_ohne_einrichtung("ClubLog", op.callsign, call)
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = _abweichender_call(op, payload.on_air_call)
+        op.clublog_rufzeichen = sorted({*op.clublog_rufzeichen, call})
+        orch.vergiss_ohne_einrichtung("ClubLog", op.callsign, call)
+        await orch._persist_config_locked()
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.delete("/operators/{callsign}/clublog-rufzeichen", response_model=OperatorOut)
@@ -576,11 +592,12 @@ async def delete_clublog_rufzeichen(
     on_air_call: str,
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
-    op = _resolve_person(orch, callsign)
-    call = on_air_call.upper().strip()
-    op.clublog_rufzeichen = [c for c in op.clublog_rufzeichen if c != call]
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = on_air_call.upper().strip()
+        op.clublog_rufzeichen = [c for c in op.clublog_rufzeichen if c != call]
+        await orch._persist_config_locked()
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.put("/operators/{callsign}/eqsl-konto", response_model=OperatorOut)
@@ -590,18 +607,19 @@ async def upsert_eqsl_konto(
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
     """Zugangsdaten eines angehaengten eQSL-Kontos fuer einen Sende-Call."""
-    from ...config.models import EqslKonto
+    async with orch._config_rmw_lock:
+        from ...config.models import EqslKonto
 
-    op = _resolve_person(orch, callsign)
-    call = _abweichender_call(op, payload.on_air_call)
-    user, passwort = payload.eqsl_user.strip(), payload.eqsl_password
-    if not user or not passwort:
-        raise HTTPException(status_code=400, detail="eQSL-Benutzer und Passwort noetig")
-    op.eqsl_konten = {**op.eqsl_konten, call: EqslKonto(user=user, password=passwort)}
-    orch.vergiss_ohne_einrichtung("eQSL", op.callsign, call)
-    await orch.persist_config()
-    orch.starte_eqsl_loop_falls_noetig("eQSL-Konto fuer Sende-Call gesetzt")
-    return _to_out(op, orch.config.active_callsign or "")
+        op = _resolve_person(orch, callsign)
+        call = _abweichender_call(op, payload.on_air_call)
+        user, passwort = payload.eqsl_user.strip(), payload.eqsl_password
+        if not user or not passwort:
+            raise HTTPException(status_code=400, detail="eQSL-Benutzer und Passwort noetig")
+        op.eqsl_konten = {**op.eqsl_konten, call: EqslKonto(user=user, password=passwort)}
+        orch.vergiss_ohne_einrichtung("eQSL", op.callsign, call)
+        await orch._persist_config_locked()
+        orch.starte_eqsl_loop_falls_noetig("eQSL-Konto fuer Sende-Call gesetzt")
+        return _to_out(op, orch.config.active_callsign or "")
 
 
 @router.delete("/operators/{callsign}/eqsl-konto", response_model=OperatorOut)
@@ -610,8 +628,9 @@ async def delete_eqsl_konto(
     on_air_call: str,
     orch: Orchestrator = Depends(get_orchestrator),
 ) -> OperatorOut:
-    op = _resolve_person(orch, callsign)
-    call = on_air_call.upper().strip()
-    op.eqsl_konten = {k: v for k, v in op.eqsl_konten.items() if k != call}
-    await orch.persist_config()
-    return _to_out(op, orch.config.active_callsign or "")
+    async with orch._config_rmw_lock:
+        op = _resolve_person(orch, callsign)
+        call = on_air_call.upper().strip()
+        op.eqsl_konten = {k: v for k, v in op.eqsl_konten.items() if k != call}
+        await orch._persist_config_locked()
+        return _to_out(op, orch.config.active_callsign or "")

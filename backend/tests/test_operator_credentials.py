@@ -10,6 +10,8 @@ dessen Logbuch haette die fremden QSOs bekommen.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -43,9 +45,13 @@ class _FakeOrch:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.persisted = 0
+        self._config_rmw_lock = asyncio.Lock()
         self.integrations_reloaded = 0
 
-    async def persist_config(self) -> None:
+    def _starte_logbuch_uploads_falls_noetig(self) -> None:
+        pass
+
+    async def _persist_config_locked(self) -> None:
         self.persisted += 1
 
     def reload_active_operator_integrations(self) -> None:

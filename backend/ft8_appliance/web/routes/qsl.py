@@ -16,6 +16,7 @@ from __future__ import annotations
 
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import case, func, literal_column, select
 
@@ -183,8 +184,8 @@ async def bild(
         typ = k.medientyp or "image/jpeg"
         if typ not in KARTEN_MEDIENTYPEN:
             raise HTTPException(status_code=404, detail="Bildformat nicht unterstuetzt")
-        return Response(
-            content=pfad.read_bytes(),
+        return FileResponse(
+            path=pfad,
             media_type=typ,
             headers={
                 # Die Bilder aendern sich nie — einmal geholt, bleibt es

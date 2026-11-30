@@ -200,6 +200,10 @@ async def test_late_direct_call_arms_a_reply_but_does_not_key_mid_slot() -> None
     o._slot_phase_s = lambda: 6.0  # type: ignore[method-assign]
     o.playback = SimpleNamespace(play=lambda pcm: None)
     o.rig.set_ptt = AsyncMock()
+    o.rig.get_ptt.return_value = False
+    o.rig.get_mode.return_value = ("PKTUSB", 2700)
+    o.rig.get_split.return_value = False
+    o.rig.get_freq.return_value = 21_074_000
     await o._ingest_late_decodes([_msg("DK9XR W1WEAK FN31", "W1WEAK", "DK9XR")], _tick(3))
     assert o.state_machine.state in (State.QSO_RESPOND, State.QSO_REPORT)
     o.rig.set_ptt.assert_not_called()

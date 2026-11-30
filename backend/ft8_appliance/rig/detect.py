@@ -23,9 +23,9 @@ _BY_ID = Path("/dev/serial/by-id")
 
 # (regex on the symlink basename, friendly model id, confidence, human label)
 _PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
-    (re.compile(r"usb-Icom_Inc\._IC-705-"),  "ic705",  "high", "Icom IC-705"),
-    (re.compile(r"usb-Icom_Inc\._IC-9700-"), "ic9700", "high", "Icom IC-9700"),
-    (re.compile(r"usb-Icom_Inc\._IC-7610-"), "ic7610", "high", "Icom IC-7610"),
+    (re.compile(r"usb-Icom_Inc\._IC-705(?:_[^ ]*?)?-if00$"),  "ic705",  "high", "Icom IC-705"),
+    (re.compile(r"usb-Icom_Inc\._IC-9700(?:_[^ ]*?)?-if00$"), "ic9700", "high", "Icom IC-9700"),
+    (re.compile(r"usb-Icom_Inc\._IC-7610(?:_[^ ]*?)?-if00$"), "ic7610", "high", "Icom IC-7610"),
     # IC-7300MK2 (2026-11-12 am Geraet gesehen): native USB statt CP2102,
     # zwei CDC-Ports. if00 ist CI-V, if02 der zweite Port — nur if00 nehmen.
     (re.compile(r"usb-Icom_Inc\._IC-7300MK2_.*-if00$"), "ic7300mk2", "high", "Icom IC-7300MK2"),

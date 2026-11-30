@@ -38,6 +38,7 @@ class AsyncTTLCache(Generic[T]):
     """Tiny coroutine-safe TTL cache keyed by string."""
 
     ttl_s: float
+    max_entries: int = 4096
     _store: dict[str, tuple[float, T]] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -56,7 +57,10 @@ class AsyncTTLCache(Generic[T]):
 
     async def set(self, key: str, value: T) -> None:
         async with self._lock:
+            self._store.pop(key, None)
             self._store[key] = (time.monotonic(), value)
+            if len(self._store) > self.max_entries:
+                self._store.pop(next(iter(self._store)))
 
     async def get_stale_ok(self, key: str) -> tuple[T | None, bool]:
         """Like :meth:`get` but also returns stale entries with ``stale=True``."""

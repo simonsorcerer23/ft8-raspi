@@ -382,7 +382,8 @@ async def test_delete_operator_reports_orphaned_qsos(tmp_path) -> None:
             active_callsign="DO3XR",
             operators=[SimpleNamespace(callsign="DO3XR"), SimpleNamespace(callsign="DK9XR")],
         ),
-        persist_config=AsyncMock(),
+        _persist_config_locked=AsyncMock(),
+        _config_rmw_lock=asyncio.Lock(),
     )
     with pytest.raises(HTTPException) as exc:
         await delete_operator("DK9XR", force=False, orch=orch)

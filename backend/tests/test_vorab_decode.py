@@ -131,8 +131,8 @@ def test_vorab_pfad_arbeitet_die_aktionen_ab():
     import inspect
     q = inspect.getsource(orch_mod.Orchestrator._vorab_decode_loop)
     assert "on_decodes" in q
-    nach = q.split("on_decodes", 1)[1]
-    assert "_drain_actions" in nach, "Aktionen bleiben liegen"
+    assert "async with self._tx_entscheidung()" in q
+    assert "await self._drain_actions(" in inspect.getsource(orch_mod.Orchestrator._tx_entscheidung)
 
 
 # ------------------------------- der regulaere Durchgang wiederholt nichts

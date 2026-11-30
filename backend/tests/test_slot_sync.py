@@ -63,14 +63,14 @@ def test_same_buffer_serves_both_modes() -> None:
 def test_tail_zero_pad_in_silence_does_not_warn(monkeypatch) -> None:
     """Sebastian 2026-06-11: FT4 spammte jede 7.5s "short by samples".
 
-    Das Zero-Pad sitzt am Slot-ENDE, das TX-Signal (FT4 ~4.48s) am Anfang.
+    Das Zero-Pad sitzt am Slot-ENDE, das TX-Signal (FT4 5.04 s) am Anfang.
     Solange wir >= signal_seconds erwischt haben, ist das Padding stille
     Lücke → KEIN log.warning (nur debug). Deterministisch via Logger-Patch
     (caplog ist im Full-Suite-Lauf von anderer Logging-Config abhängig)."""
     warns: list = []
     monkeypatch.setattr(_ss.log, "warning", lambda *a, **k: warns.append(a))
     buf = SlotBuffer(max_age_s=60.0)
-    _feed_silence(buf, 5.0, 1000.0)  # deckt die 4.48s-TX + etwas Reserve
+    _feed_silence(buf, 5.2, 1000.0)  # Deckt die vollstaendige FT4-Aussendung.
     ex = buf.extract_slot(
         1000.0, slot_seconds=FT4_SLOT_SECONDS, signal_seconds=FT4_TX_SECONDS
     )
@@ -88,3 +88,12 @@ def test_zero_pad_into_signal_still_warns(monkeypatch) -> None:
         1000.0, slot_seconds=FT4_SLOT_SECONDS, signal_seconds=FT4_TX_SECONDS
     )
     assert len(warns) == 1
+
+
+def test_slot_preserves_sample_position_after_gap() -> None:
+    buf = SlotBuffer()
+    buf.feed(b"\x01\x00" * 3, 1000.0)
+    buf.feed(b"\x02\x00" * 2, 1000.0 + 5 / SAMPLE_RATE_HZ)
+    slot = buf.extract_slot(1000.0, slot_seconds=8 / SAMPLE_RATE_HZ)
+    assert slot.actual_samples == 5
+    assert slot.pcm_s16le == bytes.fromhex("0100 0100 0100 0000 0000 0200 0200 0000")

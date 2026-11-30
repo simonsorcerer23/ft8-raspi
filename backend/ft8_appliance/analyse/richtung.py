@@ -100,7 +100,7 @@ def im_bereich(az: float, bereich: tuple[float, float] | None) -> bool:
     if bereich is None:
         return True
     von, bis = bereich
-    return (az - von) % 360.0 <= (bis - von) % 360.0 + 1e-9
+    return abs(bis - von) >= 360.0 or (az - von) % 360.0 <= (bis - von) % 360.0 + 1e-9
 
 
 def bereich_kreuzt_anschlag(bereich: tuple[float, float], endanschlag: float) -> bool:

@@ -142,7 +142,10 @@ def test_run_jt9_uses_workdir_as_cwd(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(_jt9, "work_dir", lambda: tmp_path)
     monkeypatch.setattr(_jt9.subprocess, "run", lambda cmd, **kw: seen.update(kw, cmd=cmd) or _Res())
     _jt9.run_jt9(b"\x00\x00" * 100, depth=2)
-    assert seen["cwd"] == str(tmp_path)
+    from pathlib import Path
+
+    assert Path(seen["cwd"]).parent == tmp_path
+    assert not Path(seen["cwd"]).exists()
 
 
 def test_stufe_2_und_jt9_werden_getrennt_protokolliert():
@@ -166,3 +169,12 @@ def test_stufe_2_und_jt9_werden_getrennt_protokolliert():
     assert "decoder Stufe 2: +" not in orch_src, (
         "der gemeinsame Sink darf keine Stufe mehr behaupten"
     )
+
+
+def test_dxpedition_message_contains_both_addresses() -> None:
+    raw = [_shim("K1ABC RR73; W9XYZ <KH1/KH7Z> -12")]
+    parsed = _pipe._ausgabe_decodes(raw, _tick(0), "20m", stufe=3)
+    assert [(m.call_to, m.call_from, m.message) for m in parsed] == [
+        ("K1ABC", "KH1/KH7Z", "K1ABC <KH1/KH7Z> RR73"),
+        ("W9XYZ", "KH1/KH7Z", "W9XYZ <KH1/KH7Z> -12"),
+    ]

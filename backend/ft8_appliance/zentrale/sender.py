@@ -371,6 +371,7 @@ class Zentrale:
         async with self._client() as c, httpx.AsyncClient(
                 timeout=20.0, transport=self._lokal_transport) as lc:
             await self.meldung(c, lc)
+            fehler: Exception | None = None
             for teil, abstand, aufruf in (
                 ("qso", QSO_S, lambda: self.qsos(c)),
                 ("karten", KARTEN_S, lambda: self.karten(c)),
@@ -378,10 +379,23 @@ class Zentrale:
                 ("abgleich", ABGLEICH_S, lambda: self.abgleich(c)),
             ):
                 if jetzt >= self._faellig.get(teil, 0.0):
-                    weiter = await aufruf()
+                    try:
+                        weiter = await aufruf()
+                    except ZentraleFehler as exc:
+                        if exc.dauerhaft or exc.warte_s is not None:
+                            raise
+                        log.warning("Zentrale: %s fehlgeschlagen (%s)", teil, exc)
+                        fehler = exc
+                        continue
+                    except (OSError, httpx.TransportError, ValueError) as exc:
+                        log.warning("Zentrale: %s fehlgeschlagen (%s)", teil, exc)
+                        fehler = exc
+                        continue
                     # Noch etwas offen: in der naechsten Runde weiter, nicht erst
                     # nach dem vollen Abstand.
                     self._faellig[teil] = jetzt + (MELDUNG_S if weiter else abstand)
+            if fehler is not None:
+                raise fehler
         self.letzte_ok = aufbereitung.stand_jetzt()
 
     def neues_qso(self) -> None:

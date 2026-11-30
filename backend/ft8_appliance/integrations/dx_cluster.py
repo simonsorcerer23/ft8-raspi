@@ -98,15 +98,22 @@ class DxClusterClient:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(self.host, self.port), timeout=10.0
                 )
-                writer.write(f"{self.callsign}\r\n".encode())
-                await writer.drain()
-                log.info("DX-Cluster connected to %s:%d", self.host, self.port)
-                backoff = 5.0
-                while True:
-                    line = await reader.readline()
-                    if not line:
-                        raise ConnectionError("EOF")
-                    self._ingest(line.decode("ascii", errors="replace"))
+                try:
+                    writer.write(f"{self.callsign}\r\n".encode())
+                    await writer.drain()
+                    log.info("DX-Cluster connected to %s:%d", self.host, self.port)
+                    backoff = 5.0
+                    while True:
+                        line = await asyncio.wait_for(reader.readline(), timeout=300.0)
+                        if not line:
+                            raise ConnectionError("EOF")
+                        self._ingest(line.decode("ascii", errors="replace"))
+                finally:
+                    writer.close()
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+                    except (OSError, TimeoutError):
+                        pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

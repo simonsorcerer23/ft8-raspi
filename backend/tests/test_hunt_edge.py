@@ -137,6 +137,9 @@ async def test_late_pass_uses_its_own_ldpc_factor_and_restores(monkeypatch) -> N
     seen_during: list[int] = []
 
     class _Lib:
+        def ft8_shim_get_ldpc_factor(self) -> int:
+            return 100
+
         def ft8_shim_set_ldpc_factor(self, pct: int) -> None:
             calls.append(int(pct))
 

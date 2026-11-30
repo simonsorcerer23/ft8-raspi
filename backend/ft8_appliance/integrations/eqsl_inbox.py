@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 
 import httpx
 
+from ..util.adif import station_mode
 from ..util.redact import redact_secrets
 
 log = logging.getLogger(__name__)
@@ -125,7 +126,7 @@ def lies_adif(adif: str) -> list[Karteneintrag]:
             qso_date=datum,
             time_on=zeit[:4].zfill(4),
             band=(_feld(satz, "band") or "").upper(),
-            mode=(_feld(satz, "mode") or "").upper(),
+            mode=station_mode(_feld(satz, "mode"), _feld(satz, "submode")),
             empfangen_am=_feld(satz, "eqsl_qslrdate"),
             gridsquare=_feld(satz, "gridsquare"),
             nachricht=_feld(satz, "qslmsg"),

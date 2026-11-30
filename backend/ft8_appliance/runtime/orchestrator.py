@@ -858,6 +858,8 @@ class Orchestrator:
     # Stop, Schutzabschaltungen und Betriebswechsel verwerfen auch TX-Auftraege,
     # die bereits aus der Warteschlange geholt wurden.
     _stop_nr: int = field(default=0, init=False)
+    _tx_entscheidung_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _operator_wechselt: bool = field(default=False, init=False)
     _tx_freigabe_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _qso_spill_drain_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _rig_poll_ausgefallen: bool = field(default=False, init=False)
@@ -1336,7 +1338,7 @@ class Orchestrator:
         self._spawn(self._slot_loop(), name="slot-loop")
         self._starte_vorab_decode_falls_noetig()
         self._rig_poll_ausgefallen = False
-        self._spawn(self._rig_poll_beaufsichtigen(), name="rig-poll")
+        self._spawn(self._rig_poll_mit_neustart(), name="rig-poll")
         if self.config.operating.mode_watchdog_min > 0:
             self._spawn(self._mode_watchdog_loop(), name="mode-watchdog")
             self._spawn(self._sperr_waechter_loop(), name="sperr-waechter")
@@ -1953,12 +1955,20 @@ class Orchestrator:
             # ueberschrieben wird), nie einen Eintrag ohne Datei.
             ziel_rel: str | None = None
             if daten is not None:
+                from ..util.atomicfile import atomic_write_with_backup
+
                 endung = {"image/jpeg": ".jpg", "image/png": ".png",
-                          "image/gif": ".gif"}.get(typ, ".jpg")
-                unter = wurzel / eintrag.qso_date[:4]
-                unter.mkdir(parents=True, exist_ok=True)
-                ziel = unter / (eintrag.schluessel.replace("/", "-") + endung)
-                ziel.write_bytes(daten)
+                          "image/gif": ".gif", "image/webp": ".webp"}[typ]
+                jahr = eintrag.qso_date[:4]
+                if not jahr.isascii() or not jahr.isdigit():
+                    jahr = "unbekannt"
+                unter = wurzel / op.callsign / jahr
+                ziel = unter / (str(karten_id) + endung)
+                def schreibe_karte() -> None:
+                    unter.mkdir(parents=True, exist_ok=True)
+                    atomic_write_with_backup(ziel, daten, mode=0o644)
+
+                await asyncio.to_thread(schreibe_karte)
                 ziel_rel = str(ziel.relative_to(wurzel))
 
             async with session_scope() as s:
@@ -1996,30 +2006,45 @@ class Orchestrator:
         from ..db.models import QslKarte
 
         wurzel = self.qsl_verzeichnis()
-        if not wurzel.is_dir():
-            return 0
-        vorhanden: dict[str, tuple[str, int]] = {}
-        for datei in wurzel.rglob("*"):
-            if datei.is_file() and datei.suffix.lower() in (".jpg", ".png", ".gif"):
-                vorhanden[datei.stem] = (
-                    str(datei.relative_to(wurzel)), datei.stat().st_size)
+        typen = {".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+                 ".webp": "image/webp"}
+
+        def lese_bestand() -> dict[tuple[str | None, str], tuple[str, int]]:
+            vorhanden: dict[tuple[str | None, str], tuple[str, int]] = {}
+            for datei in wurzel.rglob("*"):
+                rel = datei.relative_to(wurzel)
+                if rel.suffix.lower() not in typen or len(rel.parts) not in (2, 3):
+                    continue
+                try:
+                    if datei.is_file():
+                        owner = rel.parts[0] if len(rel.parts) == 3 else None
+                        vorhanden[(owner, datei.stem)] = (str(rel), datei.stat().st_size)
+                except FileNotFoundError:
+                    continue
+            return vorhanden
+
+        vorhanden = await asyncio.to_thread(lese_bestand)
         if not vorhanden:
             return 0
-        typen = {".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif"}
         n = 0
         async with session_scope() as s:
-            offen = list((await s.execute(
-                select(QslKarte).where(QslKarte.datei.is_(None))
-            )).scalars())
-            for k in offen:
-                treffer = vorhanden.get(k.schluessel.replace("/", "-"))
+            karten = list((await s.execute(select(QslKarte))).scalars())
+            legacy_anzahl: dict[str, int] = defaultdict(int)
+            for k in karten:
+                legacy_anzahl[k.schluessel.replace("/", "-")] += 1
+            for k in karten:
+                if k.datei is not None:
+                    continue
+                treffer = vorhanden.get((k.user_callsign, str(k.id)))
+                legacy = k.schluessel.replace("/", "-")
+                if treffer is None and legacy_anzahl[legacy] == 1:
+                    treffer = vorhanden.get((None, legacy))
                 if not treffer:
                     continue
                 pfad, groesse = treffer
                 k.datei = pfad
                 k.bytes = groesse
-                k.medientyp = typen.get("." + pfad.rsplit(".", 1)[-1].lower(),
-                                        "image/jpeg")
+                k.medientyp = typen[Path(pfad).suffix.lower()]
                 k.geholt_am = datetime.now(UTC)
                 n += 1
         if n:
@@ -2064,7 +2089,11 @@ class Orchestrator:
         → ValueError.
         """
         async with self._config_rmw_lock, self._tx_freigabe_lock:
-            await self._switch_operator_locked(callsign)
+            self._operator_wechselt = True
+            try:
+                await self._switch_operator_locked(callsign)
+            finally:
+                self._operator_wechselt = False
 
     async def _switch_operator_locked(self, callsign: str) -> None:
         target = callsign.upper().strip()
@@ -2077,7 +2106,8 @@ class Orchestrator:
         if self._tx_burst_active or self.state_machine.qso is not None:
             # Den bisherigen Burst vor dem Rufzeichenwechsel beenden.
             await self.rig.set_ptt(False)
-        self._uebernehme_operator(target, cfg)
+        async with self._tx_entscheidung_lock:
+            self._uebernehme_operator(target, cfg)
         new_op = cfg.operator
         # Worked-Sets + Blacklist neu hydratisieren (auf neuen User filtern) (sonst inkonsistent in DB)
         await self._hydrate_from_db()
@@ -2096,6 +2126,8 @@ class Orchestrator:
         # des neuen Operators ueber effective_max/2 liegt, runter clampen.
         # Sebastian 2026-05-24 (v0.2.3).
         await self._apply_tx_power_safety_floor("operator_switch")
+        await self._persist_config_locked()
+        self._betrieb_gewechselt()
         log.info(
             "switch_operator done: active=%s worked=%d blacklist=%d",
             new_op.callsign, len(self._worked_calls),
@@ -2119,6 +2151,8 @@ class Orchestrator:
                 sm.state = State.IDLE
         sm.ctx.recent_logged.clear()
         sm.ctx.recent_qso_ctx.clear()
+        sm.ctx.recent_until.clear()
+        sm.ctx.worked_until.clear()
         cfg.active_callsign = target
         new_op = cfg.operator
         sm.ctx.callsign = new_op.callsign
@@ -2898,20 +2932,24 @@ class Orchestrator:
         await self._refresh_hardware_state(synthetic_tick)
 
     async def handle_start_cq(self) -> None:
+        stop_nr = self._stop_nr
         await self._refresh_hw_for_control()
-        self.state_machine.on_user_start_cq(self._hardware_state)
-        await self._drain_actions()
+        hw = await self._tx_entscheidungszustand(self._hardware_state)
+        async with self._tx_entscheidung():
+            if hw is None or not self._entscheidung_aktuell(stop_nr):
+                return
+            self.state_machine.on_user_start_cq(hw)
         # Aus dem Zustand ableiten: laeuft Hunting weiter, wird "cq+hunt"
         # gemerkt. Scheiterten die Guards in on_user_start_cq, steht auto_cq
         # gar nicht an — dann schreiben wir auch kein "cq" mehr.
         self._persist_boot_mode_from_state()
 
     async def handle_stop(self) -> None:
-        self._tx_aufgeschoben_nr += 1      # Aufgeschobenes verfaellt
-        self._stop_nr += 1
-        self.state_machine.on_user_stop()
-        self._halte_swr_sperre()
-        await self._drain_actions()
+        async with self._tx_entscheidung():
+            self._tx_aufgeschoben_nr += 1
+            self._stop_nr += 1
+            self.state_machine.on_user_stop()
+            self._halte_swr_sperre()
         # Stop schaltet beide Schalter aus → ergibt "off"
         self._persist_boot_mode_from_state()
 
@@ -2925,9 +2963,9 @@ class Orchestrator:
         # fehlfeuern. 120 s decken Panic→Kill→Boot locker ab; der neue Prozess
         # startet mit grace=0 + 60-s-Delay + boot_mode-Restore, also kein Fehlalarm.
         self._mode_watchdog_grace_until = time.time() + 120.0
-        self.state_machine.on_user_stop()
-        self._halte_swr_sperre()
-        await self._drain_actions()
+        async with self._tx_entscheidung():
+            self.state_machine.on_user_stop()
+            self._halte_swr_sperre()
         try:
             await self.rig.set_ptt(False)
         except Exception as exc:
@@ -2949,15 +2987,23 @@ class Orchestrator:
         self.state_machine.on_user_reset_lock()
 
     async def handle_reply_to(self, decoded: DecodedMsg) -> None:
+        stop_nr = self._stop_nr
         await self._refresh_hw_for_control()
-        self.state_machine.on_user_reply_to(self._hardware_state, decoded)
-        await self._drain_actions()
+        hw = await self._tx_entscheidungszustand(self._hardware_state)
+        async with self._tx_entscheidung():
+            if hw is None or not self._entscheidung_aktuell(stop_nr):
+                return
+            self.state_machine.on_user_reply_to(hw, decoded)
 
     async def handle_tail_end(self, decoded: DecodedMsg) -> None:
         """v0.12.0 — manueller 🎯-Klick in der UI auf einen RR73/73-Decode."""
+        stop_nr = self._stop_nr
         await self._refresh_hw_for_control()
-        self.state_machine.on_user_tail_end(self._hardware_state, decoded)
-        await self._drain_actions()
+        hw = await self._tx_entscheidungszustand(self._hardware_state)
+        async with self._tx_entscheidung():
+            if hw is None or not self._entscheidung_aktuell(stop_nr):
+                return
+            self.state_machine.on_user_tail_end(hw, decoded)
 
     async def handle_shutdown(self) -> None:
         """Sauberes System-Shutdown via systemd. Vorher: STOP_TX, PTT
@@ -3192,7 +3238,8 @@ class Orchestrator:
                 exists = await s.get(DbBlacklist, call)
                 if exists is None:
                     s.add(DbBlacklist(
-                        call=call, added=datetime.now(UTC), reason=reason
+                        call=call, added=datetime.now(UTC), reason=reason,
+                        user_callsign=self.config.operator.callsign
                     ))
         except Exception as exc:
             log.warning("blacklist DB persist failed: %s", exc)
@@ -3552,7 +3599,10 @@ class Orchestrator:
             ttl_min = 10
         try:
             async with session_scope() as s:
-                offen = await repository.offene_qsos(s, minuten=ttl_min)
+                offen = await repository.offene_qsos(
+                    s, minuten=ttl_min, user_callsign=self.config.operator.callsign,
+                    include_unowned=len(self.config.operators) == 1,
+                )
         except Exception as exc:
             log.warning("Offene QSOs nicht wiederherstellbar: %s", exc)
             return
@@ -3603,7 +3653,10 @@ class Orchestrator:
             return
         try:
             async with session_scope() as s:
-                stand = await repository.fehlversuche_je_call(s, stunden=6)
+                stand = await repository.fehlversuche_je_call(
+                    s, stunden=6, user_callsign=self.config.operator.callsign,
+                    include_unowned=len(self.config.operators) == 1,
+                )
         except Exception as exc:
             log.warning("Fehlversuche nicht wiederherstellbar: %s", exc)
             return
@@ -3651,7 +3704,10 @@ class Orchestrator:
             return
         try:
             async with session_scope() as s:
-                zeilen = await repository.letzte_anruf_ergebnisse(s, limit=fenster)
+                zeilen = await repository.letzte_anruf_ergebnisse(
+                    s, limit=fenster, user_callsign=self.config.operator.callsign,
+                    include_unowned=len(self.config.operators) == 1,
+                )
         except Exception as exc:
             log.warning("Anrufergebnisse nicht wiederherstellbar: %s", exc)
             return
@@ -5113,42 +5169,35 @@ class Orchestrator:
                     if (self._in_slot_tick or stop_nr != self._stop_nr
                             or (self._last_slot is not None and self._last_slot.index >= index)):
                         continue
-                    await self._refresh_decode_context(decodes)
-                    if (self._in_slot_tick or stop_nr != self._stop_nr
-                            or (self._last_slot is not None and self._last_slot.index >= index)):
-                        continue
-                    self._last_decodes = decodes
-                    self._vorab_verarbeitet = (
-                        index, {d.message for d in decodes if d.message}
-                    )
-                    self._hardware_state = self._hardware_snapshot(
-                        self._last_rig, self._hardware_state.cpu_temp_c)
-                    self._setze_fern_gate_arm(index)
-                    self._setze_zellen_arm()
-                    self._setze_schwach_arm()
-                    self._setze_kontroll_arm()
-                    self._setze_ew_arm()
-                    # Die Paritaet des Slots, um dessen Decodes es geht. Bis
-                    # 2026-11-14 setzte sie nur der regulaere Durchgang: Der
-                    # Vorab-Durchgang rechnete mit der des vorigen Slots,
-                    # und der Filter slot_paritaet warf genau die Rufer weg,
-                    # die uns hoeren koennen. Die A/B-Messung vom 11./12.09.
-                    # ("1,06 statt 1,28 Kandidaten") lief mit diesem Fehler.
-                    self.state_machine.ctx.current_slot_parity = self._compute_slot_parity(tick)
-                    self.state_machine.ctx.vorab_decode_aktiv = True
-                    try:
-                        self.state_machine.on_decodes(self._hardware_state, decodes)
-                        self._protokolliere_kandidaten(datetime.now(UTC))
-                    finally:
-                        self.state_machine.ctx.vorab_decode_aktiv = False
-                    # Ohne dieses Abarbeiten war der ganze Umbau wirkungslos:
-                    # on_decodes legt die Entscheidung nur in die Warteschlange,
-                    # ausgefuehrt haette sie erst der regulaere Tick — also
-                    # genau so spaet wie vorher. Ueberall sonst folgt
-                    # _drain_actions unmittelbar auf on_decodes; hier fehlte es.
-                    # _do_tx_message wartet die Slot-Grenze ab, die Aussendung
-                    # beginnt also puenktlich statt verfrueht.
-                    await self._drain_actions()
+                    hw = await self._tx_entscheidungszustand()
+                    async with self._tx_entscheidung():
+                        if (hw is None or self._in_slot_tick or not self._entscheidung_aktuell(stop_nr)
+                                or (self._last_slot is not None and self._last_slot.index >= index)):
+                            continue
+                        await self._refresh_decode_context(decodes)
+                        self._last_decodes = decodes
+                        self._vorab_verarbeitet = (
+                            index, {d.message for d in decodes if d.message}
+                        )
+                        self._hardware_state = hw
+                        self._setze_fern_gate_arm(index)
+                        self._setze_zellen_arm()
+                        self._setze_schwach_arm()
+                        self._setze_kontroll_arm()
+                        self._setze_ew_arm()
+                        # Die Paritaet des Slots, um dessen Decodes es geht. Bis
+                        # 2026-11-14 setzte sie nur der regulaere Durchgang: Der
+                        # Vorab-Durchgang rechnete mit der des vorigen Slots,
+                        # und der Filter slot_paritaet warf genau die Rufer weg,
+                        # die uns hoeren koennen. Die A/B-Messung vom 11./12.09.
+                        # ("1,06 statt 1,28 Kandidaten") lief mit diesem Fehler.
+                        self.state_machine.ctx.current_slot_parity = self._compute_slot_parity(tick)
+                        self.state_machine.ctx.vorab_decode_aktiv = True
+                        try:
+                            self.state_machine.on_decodes(self._hardware_state, decodes)
+                            self._protokolliere_kandidaten(datetime.now(UTC))
+                        finally:
+                            self.state_machine.ctx.vorab_decode_aktiv = False
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -5311,7 +5360,15 @@ class Orchestrator:
     async def _slot_loop(self) -> None:
         try:
             async for tick in self.slot_clock:
-                await self.process_slot(tick)
+                try:
+                    await self.process_slot(tick)
+                except Exception:
+                    log.exception("slot %s failed", tick.index)
+                    self._stop_nr += 1
+                    self._tx_aufgeschoben_nr += 1
+                    self.state_machine.discard_pending_tx()
+                    if self._tx_burst_active:
+                        await self._do_stop_tx({})
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -5441,34 +5498,32 @@ class Orchestrator:
         await self._publish_decodes(decodes)
         _phasen["veroeffentlichen"] = round(time.time() - _t, 3); _t = time.time()
 
-        if stop_nr != self._stop_nr:
-            self._push_status()
-            return
-        self._hardware_state = self._hardware_snapshot(
-            self._last_rig, self._hardware_state.cpu_temp_c)
+        async with self._tx_entscheidung(slot_getrieben=True):
+            if not self._entscheidung_aktuell(stop_nr):
+                self._push_status()
+                return
+            self._hardware_state = self._hardware_snapshot(
+                self._last_rig, self._hardware_state.cpu_temp_c)
 
-        # 4. drive the state machine — ohne die, die der Vorab-Durchgang
-        #    fuer diesen Slot bereits verarbeitet hat.
-        self._setze_fern_gate_arm(tick.index)
-        self._setze_zellen_arm()
-        self._setze_schwach_arm()
-        self._setze_kontroll_arm()
-        self._setze_ew_arm()
-        self._persist_filter_drops()
-        self._zeitprotokoll_tick()
-        self.state_machine.on_decodes(
-            self._hardware_state, self._vorab_neue_decodes(tick, decodes),
-        )
-        self._protokolliere_kandidaten(datetime.now(UTC))
-        # Der Picker soll den ganzen Slot sehen, nicht nur den Rest.
-        self.state_machine.last_decodes = list(decodes)
-        _phasen["zustandsmaschine"] = round(time.time() - _t, 3)
-        _phasen["summe_bis_tx"] = round(self._slot_phase_s(), 3)
-        self._slot_phasen_s = _phasen
-        self.state_machine.on_slot_tick(self._hardware_state, tick)
-
-        # 5. execute emitted actions
-        await self._drain_actions(slot_getrieben=True)
+            # 4. drive the state machine — ohne die, die der Vorab-Durchgang
+            #    fuer diesen Slot bereits verarbeitet hat.
+            self._setze_fern_gate_arm(tick.index)
+            self._setze_zellen_arm()
+            self._setze_schwach_arm()
+            self._setze_kontroll_arm()
+            self._setze_ew_arm()
+            self._persist_filter_drops()
+            self._zeitprotokoll_tick()
+            self.state_machine.on_decodes(
+                self._hardware_state, self._vorab_neue_decodes(tick, decodes),
+            )
+            self._protokolliere_kandidaten(datetime.now(UTC))
+            # Der Picker soll den ganzen Slot sehen, nicht nur den Rest.
+            self.state_machine.last_decodes = list(decodes)
+            _phasen["zustandsmaschine"] = round(time.time() - _t, 3)
+            _phasen["summe_bis_tx"] = round(self._slot_phase_s(), 3)
+            self._slot_phasen_s = _phasen
+            self.state_machine.on_slot_tick(self._hardware_state, tick)
 
         try:
             await self._maybe_run_autopilot()
@@ -5574,6 +5629,7 @@ class Orchestrator:
         """
         if not decodes:
             return
+        stop_nr = self._stop_nr
         self._last_decodes = list(self._last_decodes) + list(decodes)
         if self._slot_history:
             self._slot_history[-1].extend(decodes)
@@ -5606,26 +5662,26 @@ class Orchestrator:
         # und ist rund eine Sekunde nach Slotbeginn da — puenktlich genug.
         # v0.189.0 hielt sie pauschal fuer spaet und schob jede von ihr
         # ausgeloeste Wiederholung um 30 s auf.
-        if self._decodes_vor_wechsel(tick.posix):
-            # Funde von der alten Frequenz oder im alten Takt: anzeigen und
-            # speichern ja, anrufen nein (_betrieb_gewechselt).
-            log.info("spaete Decodes aus Slot %d verworfen: vor dem Betriebswechsel",
-                     tick.index)
-            self._push_status()
-            return
-        self._hardware_state = self._hardware_snapshot(
-            self._last_rig, self._hardware_state.cpu_temp_c)
-        self.state_machine.ctx.spaete_charge = (
-            self._slot_phase_s() > self.config.operating.tx_latency_max_s)
-        try:
-            self.state_machine.on_decodes(self._hardware_state, decodes)
-        finally:
-            self.state_machine.ctx.spaete_charge = False
-        self._protokolliere_kandidaten(datetime.now(UTC))
-        # on_decodes ersetzt last_decodes durch die Charge — fuer den
-        # CQ-Frequenz-Picker soll der ganze Slot sichtbar bleiben.
-        self.state_machine.last_decodes = list(self._last_decodes)
-        await self._drain_actions(spaete_grenze=tick.posix)
+        hw = await self._tx_entscheidungszustand()
+        async with self._tx_entscheidung(spaete_grenze=tick.posix):
+            if hw is None or not self._entscheidung_aktuell(stop_nr) or self._decodes_vor_wechsel(tick.posix):
+                # Funde von der alten Frequenz oder im alten Takt: anzeigen und
+                # speichern ja, anrufen nein (_betrieb_gewechselt).
+                log.info("spaete Decodes aus Slot %d verworfen: vor dem Betriebswechsel",
+                         tick.index)
+                self._push_status()
+                return
+            self._hardware_state = hw
+            self.state_machine.ctx.spaete_charge = (
+                self._slot_phase_s() > self.config.operating.tx_latency_max_s)
+            try:
+                self.state_machine.on_decodes(self._hardware_state, decodes)
+            finally:
+                self.state_machine.ctx.spaete_charge = False
+            self._protokolliere_kandidaten(datetime.now(UTC))
+            # on_decodes ersetzt last_decodes durch die Charge — fuer den
+            # CQ-Frequenz-Picker soll der ganze Slot sichtbar bleiben.
+            self.state_machine.last_decodes = list(self._last_decodes)
         self._push_status()
 
     def _autopilot_allowed_modes(self) -> list[str]:
@@ -5761,9 +5817,19 @@ class Orchestrator:
         except Exception as exc:
             if sm.ctx.rotor_dreht:
                 log.warning("Rotor: Position nicht lesbar waehrend der Drehung: %s", exc)
-            sm.ctx.rotor_dreht = False
-            self._rotor_wartend = None
             self._rotor_status.update({"ist_grad": None, "fehler": str(exc)[:120]})
+            if sm.ctx.rotor_dreht and self._rotor_wartend is None:
+                try:
+                    await client.stopp()
+                except Exception:
+                    return 2.0  # Eine unbestaetigte Drehung blockiert neue QSOs.
+                self._rotor_soll = None
+                self._rotor_angehalten = False
+            sm.ctx.rotor_dreht = False
+            if self._rotor_wartend is not None:
+                weg = self._rotor_wartend[-1]
+                self._rotor_weg_tag = (self._rotor_weg_tag[0], max(0.0, self._rotor_weg_tag[1] - weg))
+                self._rotor_wartend = None
             return 30.0
         self._rotor_status.update({"ist_grad": round(ist, 1), "fehler": None})
 
@@ -5809,13 +5875,14 @@ class Orchestrator:
                     await client.stopp()
                 except Exception as exc:
                     log.warning("Rotor: Stopp bei PTT fehlgeschlagen: %s", exc)
+                    return 1.0
                 self._rotor_angehalten = True
                 return 1.0
             if self._rotor_angehalten:
                 if sendet:
                     return 1.0
-                self._rotor_angehalten = False
                 await client.drehe_auf(soll)
+                self._rotor_angehalten = False
                 self._rotor_befehl_at = jetzt
                 return 2.0
             if ri.winkelabstand(ist, soll) <= cfg.toleranz_grad:
@@ -9145,6 +9212,14 @@ class Orchestrator:
                  tab.n_anrufe, len(tab.zellen), self.state_machine.ctx.p_cq,
                  int(eingehend), float(cq_s))
 
+    async def _rig_poll_mit_neustart(self) -> None:
+        while True:
+            try:
+                await self._rig_poll_beaufsichtigen()
+            except Exception as exc:
+                _log_loop_exc("rig poll stopped; retrying", exc)
+            await asyncio.sleep(1.0)
+
     async def _rig_poll_beaufsichtigen(self) -> None:
         try:
             await self._rig_poll_loop()
@@ -9483,6 +9558,8 @@ class Orchestrator:
             # ALC closed-loop: muss jeden Tick laufen damit die PTT-
             # Abfallflanke erkannt wird (Burst-Ende = Decision-Point).
             self._apply_alc_closed_loop()
+            if self._last_rig.freq_hz is not None and self._last_rig.ptt is not None:
+                self._rig_poll_ausgefallen = False
             await asyncio.sleep(1.0)
 
     def _apply_alc_closed_loop(self) -> None:
@@ -10990,13 +11067,42 @@ class Orchestrator:
         return allowed
 
     # ------------------------------------------------------------------ action dispatch
+    def _entscheidung_aktuell(self, stop_nr: int) -> bool:
+        return stop_nr == self._stop_nr and not self._operator_wechselt
+
+    async def _tx_entscheidungszustand(
+        self, simuliert: HardwareState | None = None,
+    ) -> HardwareState | None:
+        if self.playback is None and simuliert is not None:
+            return simuliert
+        rig = self._last_rig if self.playback is None else await self._lies_rig_vor_tx()
+        if rig is None:
+            return None
+        return self._hardware_snapshot(rig, self._hardware_state.cpu_temp_c)
+
+    @contextlib.asynccontextmanager
+    async def _tx_entscheidung(
+        self, *, slot_getrieben: bool = False, spaete_grenze: float | None = None,
+    ) -> typing.AsyncIterator[None]:
+        async with self._tx_entscheidung_lock:
+            yield
+            stop_nr = self._stop_nr
+            aktionen = self.state_machine.drain_actions()
+        await self._drain_actions(
+            slot_getrieben=slot_getrieben, spaete_grenze=spaete_grenze,
+            stapel=(stop_nr, aktionen),
+        )
+
     async def _drain_actions(
         self, *, slot_getrieben: bool = False, spaete_grenze: float | None = None,
+        stapel: tuple[int, list[Action]] | None = None,
     ) -> None:
         ursprung = _TX_URSPRUNG.set((slot_getrieben, spaete_grenze))
         try:
-            stop_nr = self._stop_nr
-            for action in self.state_machine.drain_actions():
+            if stapel is None:
+                stapel = (self._stop_nr, self.state_machine.drain_actions())
+            stop_nr, aktionen = stapel
+            for action in aktionen:
                 if action.kind == "TX_MESSAGE" and self._stop_nr != stop_nr:
                     # Die Aktionen laufen der Reihe nach, ein Burst dauert 12,6 s.
                     # Kommt in dieser Zeit ein Stop, gilt er auch fuer das, was
@@ -11006,6 +11112,7 @@ class Orchestrator:
                              action.payload.get("message", ""))
                     continue
                 self._action_log.append(LoggedAction(ts=datetime.now(UTC), action=action))
+                del self._action_log[:-200]
                 handler = self._action_handlers.get(action.kind)
                 if handler is None:
                     log.warning("no handler for action %s", action.kind)
@@ -11041,7 +11148,7 @@ class Orchestrator:
             from ..statemachine.states import State
 
             return (
-                stop_nr == self._stop_nr
+                self._entscheidung_aktuell(stop_nr)
                 and self.config is config
                 and self.config.active_callsign == operator
                 and self.config.operating.mode == mode

@@ -20,6 +20,7 @@ from urllib.parse import unquote_plus, urlencode
 
 import httpx
 
+from ..util.adif import adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -84,7 +85,7 @@ def _qso_to_adif(qso: Qso, my_call: str) -> str:
         fld("time_on", qso_time),
         fld("band", qso.band),
         fld("freq", f"{qso.freq_hz / 1_000_000:.4f}"),  # MHz
-        fld("mode", qso.mode),
+        adif_mode(qso.mode, fld),
         fld("station_callsign", station_call),
         fld("operator", my_call),
     ]

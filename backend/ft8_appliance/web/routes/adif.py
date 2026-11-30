@@ -16,6 +16,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 
+from ...util.adif import adif_mode
 from ..._version import __version__
 from ...db import session_scope
 from ...db.models import Qso
@@ -56,7 +57,7 @@ def _render_adif(qsos: list[Qso], active_op: str, cty) -> str:
     out = StringIO()
     progver = __version__
     out.write(
-        f"FT8 Raspi Appliance — ADIF export v{progver}\n"
+        f"FT8 Raspi Appliance - ADIF export v{progver}\n"
         f"<ADIF_VER:5>3.1.4 "
         f"<PROGRAMID:9>ft8-raspi "
         f"{_adif_field('PROGRAMVERSION', progver)} "
@@ -84,7 +85,7 @@ def _render_adif(qsos: list[Qso], active_op: str, cty) -> str:
             _adif_field("TIME_OFF", time_off),
             _adif_field("BAND", q.band),
             _adif_field("FREQ", f"{q.freq_hz / 1_000_000:.6f}"),
-            _adif_field("MODE", q.mode),
+            adif_mode(q.mode, _adif_field, uppercase=True),
             _adif_field("RST_SENT", q.rst_sent),
             _adif_field("RST_RCVD", q.rst_rcvd),
             _adif_field("GRIDSQUARE", q.grid_rcvd),

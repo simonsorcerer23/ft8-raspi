@@ -39,6 +39,7 @@ from datetime import datetime
 
 import httpx
 
+from ..util.adif import adif_mode
 from ..db.models import Qso
 
 log = logging.getLogger(__name__)
@@ -140,7 +141,7 @@ def baue_adif(qsos: list[Qso], *, qth_nickname: str | None = None) -> str:
             _feld("qso_date", f"{ts:%Y%m%d}"),
             _feld("time_on", f"{ts:%H%M}"),
             _feld("band", _band_ohne_einheit(q.band)),
-            _feld("mode", q.mode),
+            adif_mode(q.mode, _feld),
             _feld("rst_sent", q.rst_sent),
             _feld("rst_rcvd", q.rst_rcvd),
         ]

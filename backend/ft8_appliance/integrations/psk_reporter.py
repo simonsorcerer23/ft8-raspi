@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 PSK_QUERY_URL = "https://pskreporter.info/cgi-bin/pskquery5.pl"
 PSK_UPLOAD_HOST = "report.pskreporter.info"
 PSK_UPLOAD_PORT = 4739
-PSK_UPLOAD_MAX_RECORDS_PER_PACKET = 80
+PSK_UPLOAD_MAX_DATAGRAM_BYTES = 1200
 
 
 @dataclass(slots=True)
@@ -42,6 +42,7 @@ class _PendingSpot:
     band_hz: int
     mode: str
     decoded_at: datetime
+    rx_call: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +91,7 @@ class PskReporterClient(Integration):
         self._source_id = random.randint(1, 0xFFFF_FFFF)
         # Decode-Buffer (sammelt bis zum nächsten Flush). PSK Reporter
         # moechte gleiche Calls moeglichst nur einmal pro 5-min-Fenster.
-        self._pending: dict[tuple[str, str, str], _PendingSpot] = {}
+        self._pending: dict[tuple[str, str, str, str], _PendingSpot] = {}
         self._pending_seen_count = 0
         # Wann ist der nächste Flush fällig? Frequenz auf 1× / 5 min
         # damit wir den Server nicht überlasten.
@@ -149,7 +150,8 @@ class PskReporterClient(Integration):
         """
         if not self.enabled or not self.upload_decodes:
             return
-        if not self.my_call:
+        rx_call = rx_callsign.strip().upper() or self.my_call
+        if not rx_call:
             log.debug("psk_reporter upload skipped: my_call not configured")
             return
         spot = _PendingSpot(
@@ -159,6 +161,7 @@ class PskReporterClient(Integration):
             band_hz=band_hz,
             mode=mode.upper(),
             decoded_at=decoded_at or datetime.now(UTC),
+            rx_call=rx_call,
         )
         self._pending_seen_count += 1
         key = self._spot_key(spot)
@@ -180,7 +183,7 @@ class PskReporterClient(Integration):
         self._pending.clear()
         self._pending_seen_count = 0
         try:
-            chunks = list(_chunks(spots, PSK_UPLOAD_MAX_RECORDS_PER_PACKET))
+            chunks = list(self._packet_batches(spots))
             loop = asyncio.get_running_loop()
             for chunk in chunks:
                 pkt = self._build_ipfix_packet(chunk)
@@ -196,9 +199,9 @@ class PskReporterClient(Integration):
             log.warning("psk_reporter UDP flush failed: %r", exc)
 
     @staticmethod
-    def _spot_key(spot: _PendingSpot) -> tuple[str, str, str]:
+    def _spot_key(spot: _PendingSpot) -> tuple[str, str, str, str]:
         band = _band_from_freq(spot.band_hz) or str(spot.band_hz)
-        return (spot.sender_call, band, spot.mode)
+        return (spot.rx_call, spot.sender_call, band, spot.mode)
 
     @staticmethod
     def _prefer_spot(new: _PendingSpot, old: _PendingSpot) -> bool:
@@ -223,7 +226,35 @@ class PskReporterClient(Integration):
     _RX_TEMPLATE_ID = 0x0507  # PSK Reporter docs setzen das exakt so
     _TX_TEMPLATE_ID = 0x0508
 
-    def _build_ipfix_packet(self, spots: list[_PendingSpot]) -> bytes:
+    def _packet_batches(self, spots: list[_PendingSpot]):
+        empfaenger: dict[str, list[_PendingSpot]] = {}
+        for spot in spots:
+            empfaenger.setdefault(spot.rx_call or self.my_call, []).append(spot)
+        for rx_call, reihe in empfaenger.items():
+            # Header, templates, receiver data and sender set header. The
+            # remaining three bytes cover maximum padding of the sender set.
+            verfuegbar = PSK_UPLOAD_MAX_DATAGRAM_BYTES - len(
+                self._build_ipfix_packet([], rx_call=rx_call)
+            ) - 3
+            charge: list[_PendingSpot] = []
+            groesse = 0
+            for spot in reihe:
+                laenge = len(self._pack_sender(spot))
+                if laenge > verfuegbar:
+                    log.warning("PSK Reporter: Ein Empfangsdatensatz ist zu gross")
+                    continue
+                if groesse + laenge > verfuegbar:
+                    yield charge
+                    charge = []
+                    groesse = 0
+                charge.append(spot)
+                groesse += laenge
+            if charge:
+                yield charge
+
+    def _build_ipfix_packet(
+        self, spots: list[_PendingSpot], *, rx_call: str = "",
+    ) -> bytes:
         """Pack header + 2 templates + 2 data sets in ein UDP-Paket."""
         export_time = int(time.time())
         # Die Sequenznummer zaehlt Berichte, nicht Pakete (pskdev.html): Sie
@@ -269,7 +300,7 @@ class PskReporterClient(Integration):
 
         # --- Data-Set Receiver (genau 1 Record) ---
         rx_record = (
-            self._pack_varstr(self.my_call)
+            self._pack_varstr(rx_call or (spots[0].rx_call if spots else "") or self.my_call)
             + self._pack_varstr(self.my_grid)
             + self._pack_varstr(self.decoder_software)
             # Antennenangabe bleibt leer: Bis 2026-11-14 stand hier fest
@@ -279,17 +310,7 @@ class PskReporterClient(Integration):
         rx_data = self._pack_set(self._RX_TEMPLATE_ID, rx_record)
 
         # --- Data-Set Sender (n Records) ---
-        tx_records = b""
-        for s in spots:
-            tx_records += (
-                self._pack_varstr(s.sender_call)
-                + struct.pack(">I", s.band_hz)
-                + struct.pack(">b", max(-128, min(127, s.snr_db)))
-                + self._pack_varstr(s.mode)
-                + self._pack_varstr(s.sender_grid or "")
-                + struct.pack(">B", 1)  # automatisch dekodiert
-                + struct.pack(">I", int(s.decoded_at.timestamp()))
-            )
+        tx_records = b"".join(self._pack_sender(spot) for spot in spots)
         tx_data = self._pack_set(self._TX_TEMPLATE_ID, tx_records)
 
         body = template_set + rx_data + tx_data
@@ -302,6 +323,17 @@ class PskReporterClient(Integration):
             self._observation_domain_id,
         )
         return header + body
+
+    def _pack_sender(self, spot: _PendingSpot) -> bytes:
+        return (
+            self._pack_varstr(spot.sender_call)
+            + struct.pack(">I", spot.band_hz)
+            + struct.pack(">b", max(-128, min(127, spot.snr_db)))
+            + self._pack_varstr(spot.mode)
+            + self._pack_varstr(spot.sender_grid or "")
+            + struct.pack(">B", 1)
+            + struct.pack(">I", int(spot.decoded_at.timestamp()))
+        )
 
     @staticmethod
     def _pack_template(template_id: int, fields: list[tuple[int, int]],
@@ -386,7 +418,3 @@ def _band_from_freq(hz: int) -> str | None:
         if lo <= hz <= hi:
             return name
     return None
-
-
-def _chunks[T](items: list[T], size: int) -> list[list[T]]:
-    return [items[i:i + size] for i in range(0, len(items), size)]
