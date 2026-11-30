@@ -1371,7 +1371,8 @@ class StateMachine:
                 self.ctx.cq_count = 0
                 self.state = State.IDLE
                 return
-            if any(aktion.kind == "TX_MESSAGE" for aktion in self._pending):
+            if any(a.kind == "TX_MESSAGE" and a.payload.get("kind") in ("ack73", "rr73")
+                   for a in self._pending):
                 return  # A closing 73 already owns this slot.
             # Slot-Parity: nur in der konfigurierten Slot-Haelfte senden,
             # der andere Slot bleibt RX. Sebastian sah 2026-05-23 dass
