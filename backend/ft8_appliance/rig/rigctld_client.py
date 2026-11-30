@@ -165,12 +165,14 @@ class RigctldClient:
             assert self._reader is not None
             try:
                 width = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
-            except (asyncio.CancelledError, TimeoutError, OSError):
+                if not width:
+                    raise ConnectionError("rigctld closed during get mode")
+                return mode, int(width.decode().strip())
+            except (asyncio.CancelledError, TimeoutError, OSError, ValueError):
                 # Same hazard as in _send: a late width-line on the socket
                 # would shift every subsequent read. Drop the socket.
                 await self.close()
                 raise
-        return mode, int(width.decode().rstrip())
 
     async def get_ptt(self) -> bool:
         async with self._lock:
@@ -254,14 +256,13 @@ class RigctldClient:
                 setattr(snap, attr, cast(await self.get_level(level_name)))
             except Exception:
                 pass
-        # Vorverstaerker und Abschwaecher sind in hamlib Level (dB), keine
-        # Funktionen: ``u PREAMP`` und ``u ATT`` liefern RPRT -1, und bis
-        # 2026-11-14 zeigte die Oberflaeche deshalb beide immer als "aus".
-        for attr, level_name in (("preamp_on", "PREAMP"), ("att_on", "ATT")):
-            try:
-                setattr(snap, attr, (await self.get_level(level_name)) > 0)
-            except Exception:
-                pass
+        # Both controls are levels. Reuse the ATT value from this snapshot.
+        try:
+            snap.preamp_on = await self.get_level("PREAMP") > 0
+        except Exception:
+            pass
+        if snap.att_db is not None:
+            snap.att_on = snap.att_db > 0
         # On/off functions (Hamlib: ``u <name>`` returns 0/1)
         for attr, func_name in (
             ("nb_on",     "NB"),
@@ -291,10 +292,7 @@ class RigctldClient:
             snap.split_on = await self.get_split()
         except Exception:
             pass
-        try:
-            snap.battery_v = await self.get_battery_v()
-        except Exception:
-            pass
+        snap.battery_v = snap.vd_v
         return snap
 
     # ------------------------------------------------------------------ extra getters

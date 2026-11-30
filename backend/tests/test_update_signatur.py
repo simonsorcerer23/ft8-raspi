@@ -82,7 +82,7 @@ def test_pruefung_kommt_vor_wartemodus_und_checkout() -> None:
     zuruecklassen (der Wartemodus stoppt neue Anrufe)."""
     pruef = SKRIPT.index("verify-tag")
     assert pruef < SKRIPT.index('checking orchestrator idle-state')
-    assert pruef < SKRIPT.index('git checkout --quiet "${LATEST_TAG}"')
+    assert pruef < SKRIPT.index('if ! checkout_release "${LATEST_TAG}"')
     block = SKRIPT[pruef - 400:pruef + 300]
     assert "die " in block, "Ablehnung muss abbrechen, nicht nur warnen"
 

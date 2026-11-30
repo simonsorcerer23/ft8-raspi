@@ -13,6 +13,7 @@ sebastian ALL=(root) NOPASSWD: \
     /bin/systemctl start ft8-self-update, \
     /bin/systemctl start ft8-self-update.service, \
     /bin/systemctl start --no-block ft8-self-update.service, \
+    /bin/cat /etc/ft8-appliance/config.yaml, \
     /bin/systemctl daemon-reload, \
     /bin/systemctl start ft8-ap-fallback, \
     /bin/systemctl start ft8-ap-fallback.service, \

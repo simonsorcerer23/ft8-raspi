@@ -12,6 +12,8 @@ Enthält zusätzlich Version/Self-Update-Endpoints (`/system/version`,
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import os
 import re
@@ -175,7 +177,7 @@ async def get_system_info() -> SystemInfo:
     used_mb, total_mb = _meminfo()
     used_gb, total_gb = _diskinfo()
     load = _loadavg()
-    throttled_hex, throttled_healthy = _throttled()
+    throttled_hex, throttled_healthy = await asyncio.to_thread(_throttled)
     return SystemInfo(
         pi_model=_pi_model(),
         uptime_s=_uptime_s(),
@@ -291,9 +293,9 @@ class VersionInfo(BaseModel):
 @router.get("/system/version", response_model=VersionInfo)
 async def get_version() -> VersionInfo:
     version, tag = _read_installed_version()
-    latest = _read_latest_local_tag()
+    latest = await asyncio.to_thread(_read_latest_local_tag)
     is_git = (_REPO_ROOT / ".git").is_dir()
-    desc = _git_describe()
+    desc = await asyncio.to_thread(_git_describe)
 
     update_available = False
     if latest is not None:
@@ -308,7 +310,7 @@ async def get_version() -> VersionInfo:
         git_describe=desc,
         latest_version=latest,
         update_available=update_available,
-        update_in_progress=_update_in_progress(),
+        update_in_progress=await asyncio.to_thread(_update_in_progress),
         last_fetch_at=_last_fetch_at(),
         repo_is_git=is_git,
     )
@@ -334,7 +336,7 @@ async def trigger_self_update() -> SelfUpdateResponse:
             detail="Pi ist keine git-Installation — siehe docs/self_update.md für Migration",
         )
 
-    if _update_in_progress():
+    if await asyncio.to_thread(_update_in_progress):
         return SelfUpdateResponse(triggered=False, detail="already in progress")
 
     # sudoers.d/ft8-self-update erlaubt diesen Aufruf NOPASSWD.
@@ -346,7 +348,7 @@ async def trigger_self_update() -> SelfUpdateResponse:
     # restart koennen >5s dauern). Fortschritt verfolgt das Frontend
     # ueber update_in_progress() polling.
     try:
-        r = subprocess.run(
+        r = await asyncio.to_thread(subprocess.run,
             ["sudo", "-n", "/bin/systemctl", "start", "--no-block",
              "ft8-self-update.service"],
             capture_output=True, text=True, timeout=10,

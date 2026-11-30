@@ -274,6 +274,13 @@
             <input type="text" placeholder={op.has_clublog_credentials
                      ? t('opadmin.unchanged') : ''}
                    bind:value={credForm[op.callsign].clublog_api_key} /></label>
+          <div class="cf-title">
+            <span>eQSL</span>
+            {#if op.has_eqsl_credentials || op.eqsl_user}
+              <button class="btn sm del" onclick={() => clearCreds(op, 'eQSL')}
+                      disabled={busy}>{t('opadmin.clear_creds')}</button>
+            {/if}
+          </div>
           <label><span>{t('opadmin.eqsl_user')}</span>
             <input type="text" bind:value={credForm[op.callsign].eqsl_user} /></label>
           <label><span>{t('opadmin.eqsl_password')}</span>
@@ -282,6 +289,13 @@
                    bind:value={credForm[op.callsign].eqsl_password} /></label>
           <label><span>{t('opadmin.eqsl_nickname')}</span>
             <input type="text" bind:value={credForm[op.callsign].eqsl_qth_nickname} /></label>
+          <div class="cf-title">
+            <span>LoTW</span>
+            {#if op.lotw_station_location}
+              <button class="btn sm del" onclick={() => clearCreds(op, 'LoTW')}
+                      disabled={busy}>{t('opadmin.clear_creds')}</button>
+            {/if}
+          </div>
           <label><span>{t('opadmin.lotw_location')}</span>
             <input type="text" bind:value={credForm[op.callsign].lotw_station_location} /></label>
           <label><span>{t('opadmin.lotw_cert_pw')}</span>

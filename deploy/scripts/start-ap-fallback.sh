@@ -13,22 +13,36 @@ set -euo pipefail
 # ZUERST die Konfiguration, erst danach das WLAN anfassen. Scheitert das
 # Erzeugen (keine oder eine bekannte Passphrase), bleibt wlan0 im
 # Client-Modus — sonst waere die Station ohne Hotspot UND ohne WLAN.
-/usr/bin/python3 "$(dirname "$(readlink -f "$0")")/render-ap-conf.py"
+SKRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+/usr/bin/python3 "$SKRIPT_DIR/render-ap-conf.py"
 
 AP_IP=192.168.66.1/24
 IFACE=wlan0
 
-# Stop NetworkManager from fighting us for wlan0 — and WAIT until it has
-# actually let go. `nmcli device set ... managed no` returns before
-# wpa_supplicant releases the interface; hostapd started in that window
-# dies with "Could not connect to kernel driver" (seen live 2026-09-06).
-nmcli device set "${IFACE}" managed no || true
+# Wait until NetworkManager has released wlan0. On any failure after
+# taking it out of client mode, return it to NetworkManager.
+rollback() {
+    local rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ]; then
+        "$SKRIPT_DIR/stop-ap-fallback.sh" || true
+    fi
+    exit "$rc"
+}
+trap rollback EXIT
+nmcli device set "${IFACE}" managed no
+UNMANAGED=0
 for _ in $(seq 1 20); do
     if nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep -q "^${IFACE}:unmanaged"; then
+        UNMANAGED=1
         break
     fi
     sleep 0.25
 done
+if [ "$UNMANAGED" -ne 1 ]; then
+    echo "AP-fallback FAILED: NetworkManager hält ${IFACE} weiter" >&2
+    exit 1
+fi
 sleep 0.5
 
 # Bring up wlan0 with the AP-mode IP
@@ -43,7 +57,12 @@ systemctl restart ft8-hostapd.service
 systemctl restart dnsmasq
 
 # Install the captive-portal NAT rule
-nft -f /etc/nftables.d/ft8-captive.nft
+{
+    if nft list table inet ft8_captive >/dev/null 2>&1; then
+        printf 'delete table inet ft8_captive\n'
+    fi
+    cat /etc/nftables.d/ft8-captive.nft
+} | nft -f -
 
 # Verify the AP is really up — a oneshot that "succeeds" while hostapd is
 # dead is exactly how this stayed unnoticed. Fail loudly instead.
@@ -53,4 +72,5 @@ if ! systemctl is-active --quiet ft8-hostapd.service; then
     journalctl -u ft8-hostapd -n 10 --no-pager -o cat >&2 || true
     exit 1
 fi
+trap - EXIT
 echo "AP-fallback active on ${AP_IP} (SSID from /etc/hostapd/ft8-ap.conf)"

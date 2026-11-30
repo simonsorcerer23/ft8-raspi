@@ -27,7 +27,14 @@ async def async_atomic_write_with_backup(path: Path, text: str, *, mode: int = 0
     """Wie :func:`atomic_write_with_backup`, aber unter einem prozessweiten
     Lock — fuer die konkurrierenden Config-Schreibpfade."""
     async with _write_lock:
-        atomic_write_with_backup(path, text, mode=mode)
+        write = asyncio.create_task(asyncio.to_thread(atomic_write_with_backup, path, text, mode=mode))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A cancelled request must not let another writer use the same
+            # backup and temp paths before this write finishes.
+            await write
+            raise
 
 
 def atomic_write_with_backup(path: Path, text: str | bytes, *, mode: int = 0o600) -> None:

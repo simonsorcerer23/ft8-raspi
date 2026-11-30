@@ -337,10 +337,17 @@ else
         else
             log "Drain-Timeout (4 min) — Update trotzdem, sobald kein Burst laeuft"
             for _i in $(seq 1 12); do
-                PTT="$(curl -fsS -m 5 "${API_BASE}/status" 2>/dev/null | jq -r '.rig.ptt // false')"
-                [ "${PTT}" != "true" ] && break
+                PTT="$(curl -fsS -m 5 "${API_BASE}/status" 2>/dev/null \
+                    | jq -r '.rig.ptt | select(type == "boolean")' 2>/dev/null || true)"
+                if [ "${PTT}" = "false" ]; then
+                    SAFE="true"; break
+                fi
                 sleep 5
             done
+            if [ "${SAFE}" != "true" ]; then
+                log "PTT aus nicht bestätigt — Update in diesem Durchgang verschoben"
+                exit 0
+            fi
         fi
     fi
 fi
@@ -375,12 +382,16 @@ log "checkout ${LATEST_TAG}"
 # Seit v0.169.1 ist es nur noch ignoriert. Die Zeile bleibt fuer den Weg von
 # einer alten Version und fuer den Rueckfall auf eine: Dort ist es tracked.
 git checkout --quiet -- backend/ft8_appliance/decode/_ft8_native.c 2>/dev/null || true
-# Laufzeit-Artefakte, die ein "git checkout" blockieren koennen. jt9 schrieb
-# decoded.txt frueher ins Arbeitsverzeichnis des Controllers (bis v0.82.2);
-# ein einzelnes verirrtes File darf kein Release aufhalten (live 2026-09-08:
-# Pi blieb zwei Timer-Laeufe lang auf v0.81.0).
-rm -f decoded.txt backend/decoded.txt 2>/dev/null || true
-if ! git checkout --quiet "${LATEST_TAG}"; then
+# Laufzeit-Artefakte aus frueheren Decoder-Versionen auch vor Rollback entfernen.
+checkout_release() {
+    local native="backend/ft8_appliance/decode/_ft8_native.c"
+    if ! git ls-files --error-unmatch -- "$native" >/dev/null 2>&1; then
+        rm -f -- "$native"
+    fi
+    rm -f -- decoded.txt backend/decoded.txt
+    git checkout --quiet "$1"
+}
+if ! checkout_release "${LATEST_TAG}"; then
     die "git checkout ${LATEST_TAG} failed — Pi bleibt auf ${CURRENT_DESC}"
 fi
 
@@ -517,7 +528,7 @@ install_and_restart() {
 # -----------------------------------------------------------------------------
 if ! install_and_restart "forward"; then
     log "forward install/restart fehlgeschlagen → Rollback"
-    git checkout --quiet "${ROLLBACK_REF}" || die "Rollback-checkout selbst fehlgeschlagen"
+    checkout_release "${ROLLBACK_REF}" || die "Rollback-checkout selbst fehlgeschlagen"
     NEEDS_PIP=1  # bei rollback immer pip neu — sicherer
     if install_and_restart "rollback"; then
         ntfy "🟡" "Update ${LATEST_TAG} install/restart failed → rolled back zu ${CURRENT_DESC}"
@@ -558,7 +569,7 @@ done
 
 if [ "${HEALTHY}" != "1" ]; then
     log "Health-Probe failed nach Update → Rollback"
-    git checkout --quiet "${ROLLBACK_REF}" || die "Rollback-checkout selbst fehlgeschlagen"
+    checkout_release "${ROLLBACK_REF}" || die "Rollback-checkout selbst fehlgeschlagen"
     NEEDS_PIP=1
     if install_and_restart "rollback"; then
         ntfy "🟡" "Update ${LATEST_TAG} health-check failed → rolled back zu ${CURRENT_DESC}"

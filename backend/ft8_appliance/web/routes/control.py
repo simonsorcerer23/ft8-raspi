@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -499,7 +501,7 @@ async def set_demo_mode(
     await orch.persist_config()
 
     try:
-        r = subprocess.run(
+        r = await asyncio.to_thread(subprocess.run,
             ["sudo", "-n", "/bin/systemctl", "restart", "--no-block",
              "ft8-controller.service"],
             capture_output=True, text=True, timeout=10,
