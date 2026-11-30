@@ -258,6 +258,20 @@ def baue_qsl(token: str, ziel: Path, *, grenze: int = 120) -> dict:
             "stand": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def entferne_oeffentliche_qsl(ziel: Path) -> None:
+    """Die hier erzeugten Karten tragen Rufzeichen im Bild selbst."""
+    schreibe(ziel, "qsl.json", {
+        "karten": [], "gesamt": 0, "neu_gespiegelt": 0,
+        "stand": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    })
+    bilder = ziel / "qsl"
+    if bilder.is_symlink():
+        raise ValueError(f"QSL-Spiegel muss ein eigenes Verzeichnis sein: {bilder}")
+    for pfad in bilder.iterdir() if bilder.is_dir() else ():
+        if pfad.stem.isascii() and pfad.stem.isdigit() and pfad.suffix in (".jpg", ".teil"):
+            pfad.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ziel", required=True, type=Path)
@@ -267,6 +281,8 @@ def main() -> int:
     ap.add_argument("--ohne-qsl", action="store_true")
     ap.add_argument("--leise", action="store_true")
     args = ap.parse_args()
+    if args.ohne_rufzeichen:
+        entferne_oeffentliche_qsl(args.ziel)
 
     try:
         token = args.token_datei.read_text().strip()
@@ -289,7 +305,7 @@ def main() -> int:
         return 1
     schreibe(args.ziel, "live.json", live)
 
-    if not args.ohne_qsl:
+    if not (args.ohne_qsl or args.ohne_rufzeichen):
         try:
             schreibe(args.ziel, "qsl.json", baue_qsl(token, args.ziel))
         except Exception as exc:

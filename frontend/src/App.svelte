@@ -101,7 +101,9 @@
 
   onMount(() => {
     const onAuthRequired = () => { authed = false; stopBoot(); };
+    const reconnect = () => { if (authed) { stopBoot(); startBoot(); } };
     window.addEventListener('ft8-auth-required', onAuthRequired);
+    window.addEventListener('ft8-stream-settings', reconnect);
     // Server ohne Token-Pflicht (oder localhost): Maske ueberspringen.
     if (!authed) {
       api.status()
@@ -111,6 +113,7 @@
     else handleAuthed();
     return () => {
       window.removeEventListener('ft8-auth-required', onAuthRequired);
+      window.removeEventListener('ft8-stream-settings', reconnect);
       stopBoot();
     };
   });
@@ -128,21 +131,7 @@
 
   let tab = $state('main');
 
-  // Map current rig dial freq to a band name for the BestTimeChart
-  function _bandFromHz(hz) {
-    if (!hz) return '20m';
-    const M = hz / 1_000_000;
-    if (M < 2)   return '160m';
-    if (M < 4.5) return '80m';
-    if (M < 8)   return '40m';
-    if (M < 11)  return '30m';
-    if (M < 15)  return '20m';
-    if (M < 19)  return '17m';
-    if (M < 22)  return '15m';
-    if (M < 25)  return '12m';
-    return '10m';
-  }
-  const currentBandName = $derived(_bandFromHz(statusStore.value.rig?.freq_hz));
+  const currentBandName = $derived(statusStore.value.active_band ?? '20m');
 
   async function handleReply(decode) {
     try {

@@ -140,7 +140,7 @@ apt-get update
 # lives in `libhamlib-utils`. Listing the non-existent name made the whole
 # apt-get install fail.
 apt-get install -y --no-install-recommends \
-    python3 python3-venv python3-dev build-essential \
+    python3 python3-venv python3-dev python3-yaml build-essential \
     libasound2-dev \
     libhamlib-utils \
     gpsd gpsd-clients \

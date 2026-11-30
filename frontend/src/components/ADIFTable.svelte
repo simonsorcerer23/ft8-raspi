@@ -254,7 +254,7 @@
     <input type="number" placeholder="min RST↓"
            value={logStore.filters.min_snr ?? ''}
            style="max-width: 6rem"
-           oninput={(e) => logStore.setFilter('min_snr', e.target.value === '' ? null : parseInt(e.target.value))}/>
+           oninput={(e) => logStore.setFilter('min_snr', Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : null)}/>
     <select value={logStore.filters.continent}
             onchange={(e) => logStore.setFilter('continent', e.target.value)}>
       <option value="">{t('log.all_continents')}</option>

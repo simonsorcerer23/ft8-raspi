@@ -17,6 +17,7 @@
       // neues Passwort sofort lokal übernehmen, sonst sperrt sich dieser
       // Browser beim nächsten Call selbst aus.
       setToken(pw.trim());
+      window.dispatchEvent(new Event('ft8-stream-settings'));
       pw = '';
       msg = t('access.pw_set');
     } catch (err) {

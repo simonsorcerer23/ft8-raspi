@@ -21,9 +21,10 @@ let lang = $state(_initial());
 export function getLang() { return lang; }
 
 export function setLang(l) {
-  if (l !== 'de' && l !== 'en') return;
+  if ((l !== 'de' && l !== 'en') || lang === l) return;
   lang = l;
   try { localStorage.setItem(STORAGE_KEY, l); } catch { /* ignore */ }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('ft8-stream-settings'));
 }
 
 export function toggleLang() { setLang(lang === 'de' ? 'en' : 'de'); }

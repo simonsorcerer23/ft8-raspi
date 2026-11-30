@@ -42,7 +42,14 @@ case "$n" in
             echo "15 min ohne Netz, starte neu"
             systemctl reboot
         else
-            echo "kein Neustart, Laufzeit erst ${laufzeit}s"
+            echo "kein Neustart, Laufzeit erst ${laufzeit}s; wiederhole WLAN-Recovery"
+            if [ "$((n % 2))" -eq 1 ]; then
+                nmcli radio wifi off; sleep 3; nmcli radio wifi on
+            else
+                modprobe -r brcmfmac_wcc brcmfmac 2>/dev/null
+                sleep 3
+                modprobe brcmfmac
+            fi
         fi
         ;;
 esac

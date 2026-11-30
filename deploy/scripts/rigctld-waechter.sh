@@ -14,7 +14,21 @@
 
 BIN="${RIGCTLD:-/usr/bin/rigctld}"
 pid=""
-trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+beende_rigctld() {
+    [ -n "$pid" ] || return 0
+    kill "$pid" 2>/dev/null
+    for _ in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || break
+        pause 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "rigctld reagiert nicht auf TERM"
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null
+    pid=""
+}
+trap 'trap "" TERM INT; beende_rigctld; exit 0' TERM INT
 
 pause() {            # unterbrechbar, damit TERM sofort wirkt
     sleep "$1" &
@@ -39,9 +53,7 @@ while :; do
     while kill -0 "$pid" 2>/dev/null; do
         if [ ! -e "$RIG_DEVICE" ]; then
             echo "Rig vom USB verschwunden - rigctld wird beendet"
-            kill "$pid" 2>/dev/null
-            wait "$pid" 2>/dev/null
-            pid=""
+            beende_rigctld
             continue 2
         fi
         pause 3

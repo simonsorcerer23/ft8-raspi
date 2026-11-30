@@ -76,7 +76,7 @@ function makeLogStore() {
         mode: filters.mode || undefined,
         grid_filter: filters.grid || undefined,
         since_days: filters.since_days || undefined,
-        min_snr_rcvd: filters.min_snr || undefined,
+        min_snr_rcvd: filters.min_snr ?? undefined,
         continent: filters.continent || undefined,
         dxcc: filters.dxcc || undefined,
         marine: filters.marine || undefined,

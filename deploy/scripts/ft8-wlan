@@ -18,9 +18,11 @@ set -euo pipefail
 export LC_ALL=C
 
 NMCLI=/usr/bin/nmcli
+PROFILE_DIR=/etc/NetworkManager/system-connections
 # Nur fuer die Tests, und nie als root: dann gilt immer /usr/bin/nmcli.
 if [ "$(id -u)" -ne 0 ] && [ -n "${FT8_WLAN_NMCLI:-}" ]; then
     NMCLI="${FT8_WLAN_NMCLI}"
+    PROFILE_DIR="${FT8_WLAN_PROFILE_DIR:-$PROFILE_DIR}"
 fi
 IFACE=wlan0
 
@@ -31,7 +33,7 @@ pruefe_name() {
     [ -n "$n" ] || fehler "leerer Name"
     [ "${#n}" -le 64 ] || fehler "Name zu lang"
     case "$n" in -*) fehler "Name darf nicht mit '-' beginnen" ;; esac
-    if printf '%s' "$n" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    if [[ "$n" == *[[:cntrl:]]* ]]; then
         fehler "Steuerzeichen im Namen"
     fi
 }
@@ -42,11 +44,32 @@ pruefe_prioritaet() {
 
 # Nur gespeicherte WLAN-Profile duerfen geaendert, geloescht oder gestartet
 # werden.
-pruefe_wlan_profil() {
-    local typ
-    typ="$("${NMCLI}" -g connection.type connection show id "$1" 2>/dev/null | head -n1)" \
-        || fehler "Profil nicht gefunden"
-    [ "$typ" = "802-11-wireless" ] || fehler "kein WLAN-Profil"
+wlan_uuid() {
+    local zeile uuid rest typ name lokale_profile treffer=""
+    lokale_profile="$("${NMCLI}" --terse --escape no --fields UUID,TYPE,NAME connection show)" \
+        || fehler "Profile nicht lesbar"
+    while IFS= read -r zeile; do
+        uuid="${zeile%%:*}"; rest="${zeile#*:}"
+        typ="${rest%%:*}"; name="${rest#*:}"
+        [[ "$name" == "$1" && "$typ" =~ ^(802-11-wireless|wifi)$ ]] || continue
+        [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || continue
+        [ -z "$treffer" ] || fehler "WLAN-Profilname mehrdeutig"
+        treffer="$uuid"
+    done <<<"$lokale_profile"
+    [ -n "$treffer" ] || fehler "WLAN-Profil nicht gefunden"
+    [ "$("${NMCLI}" -g connection.type connection show uuid "$treffer")" = "802-11-wireless" ] \
+        || fehler "kein WLAN-Profil"
+    printf '%s\n' "$treffer"
+}
+
+# GLib-Keyfile-Strings. Explizite Leerzeichen bewahren auch den Anfang
+# eines Namens oder Passworts. Der Shell-Builtin erbt keine Geheimnisse
+# an einen Kindprozess.
+keyfile_string() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v// /\\s}"
+    printf '%s' "$v"
 }
 
 [ $# -ge 1 ] || fehler "Aktion fehlt"
@@ -66,42 +89,55 @@ case "$aktion" in
         case "$auto" in yes|no) ;; *) fehler "autoconnect muss yes oder no sein" ;; esac
         psk=""
         if [ ! -t 0 ]; then
-            IFS= read -r psk || true
+            if IFS= read -r -d '' psk; then fehler "NUL im Passwort"; fi
+            psk="${psk%$'\n'}"
         fi
         if [ -n "$psk" ]; then
             if ! { [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ]; } \
                && ! [[ "$psk" =~ ^[0-9A-Fa-f]{64}$ ]]; then
                 fehler "WPA-Passwort muss 8 bis 63 Zeichen haben"
             fi
-            if printf '%s' "$psk" | LC_ALL=C grep -q '[[:cntrl:]]'; then
-                fehler "Steuerzeichen im Passwort"
+            [[ "$psk" != *[[:cntrl:]]* ]] || fehler "Steuerzeichen im Passwort"
+        fi
+        IFS= read -r uuid </proc/sys/kernel/random/uuid
+        umask 077
+        temp="$(mktemp "${PROFILE_DIR}/.ft8-${uuid}.XXXXXXXX")"
+        profil="${PROFILE_DIR}/ft8-${uuid}.nmconnection"
+        trap 'if [ -e "$temp" ]; then unlink -- "$temp"; fi' EXIT
+        {
+            printf '[connection]\nid=%s\nuuid=%s\ntype=wifi\ninterface-name=%s\n' \
+                "$(keyfile_string "$ssid")" "$uuid" "$IFACE"
+            if [ "$auto" = yes ]; then printf 'autoconnect=true\n'; else printf 'autoconnect=false\n'; fi
+            printf 'autoconnect-priority=%s\n\n[wifi]\nmode=infrastructure\nssid=' "$prio"
+            for ((i = 0; i < ${#ssid}; i++)); do printf '%d;' "'${ssid:i:1}"; done
+            printf '\n'
+            if [ -n "$psk" ]; then
+                printf '\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n' "$(keyfile_string "$psk")"
             fi
-        fi
-        "${NMCLI}" connection add type wifi con-name "$ssid" ifname "${IFACE}" ssid "$ssid"
-        mods=(connection.autoconnect "$auto" connection.autoconnect-priority "$prio")
-        if [ -n "$psk" ]; then
-            mods+=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$psk")
-        fi
-        if ! "${NMCLI}" connection modify id "$ssid" "${mods[@]}"; then
-            # Halb angelegtes Profil wieder weg, damit der naechste Versuch sauber ist.
-            "${NMCLI}" connection delete id "$ssid" >/dev/null 2>&1 || true
+            printf '\n[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+        } >"$temp"
+        mv -T -- "$temp" "$profil"
+        trap 'if [ -e "$profil" ]; then unlink -- "$profil"; fi' EXIT
+        if ! "${NMCLI}" connection load "$profil"; then
+            "${NMCLI}" connection delete uuid "$uuid" >/dev/null 2>&1 || true
             exit 1
         fi
+        trap - EXIT
         ;;
     delete)
         [ $# -eq 1 ] || fehler "delete <name>"
-        pruefe_name "$1"; pruefe_wlan_profil "$1"
-        exec "${NMCLI}" connection delete id "$1"
+        pruefe_name "$1"; uuid="$(wlan_uuid "$1")"
+        exec "${NMCLI}" connection delete uuid "$uuid"
         ;;
     priority)
         [ $# -eq 2 ] || fehler "priority <name> <prioritaet>"
-        pruefe_name "$1"; pruefe_prioritaet "$2"; pruefe_wlan_profil "$1"
-        exec "${NMCLI}" connection modify id "$1" connection.autoconnect-priority "$2"
+        pruefe_name "$1"; pruefe_prioritaet "$2"; uuid="$(wlan_uuid "$1")"
+        exec "${NMCLI}" connection modify uuid "$uuid" connection.autoconnect-priority "$2"
         ;;
     up)
         [ $# -eq 1 ] || fehler "up <name>"
-        pruefe_name "$1"; pruefe_wlan_profil "$1"
-        exec "${NMCLI}" connection up id "$1"
+        pruefe_name "$1"; uuid="$(wlan_uuid "$1")"
+        exec "${NMCLI}" connection up uuid "$uuid"
         ;;
     *)
         fehler "unbekannte Aktion"

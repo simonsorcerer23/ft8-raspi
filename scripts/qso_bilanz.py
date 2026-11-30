@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
+from contextlib import closing, contextmanager
 import statistics
 import sqlite3
 import subprocess
@@ -66,16 +66,32 @@ PI_HTTP = os.environ.get("FT8_PI", "http://ft8-pi5:8000").rstrip("/")
 FERN = "/var/lib/ft8-appliance/qso.sqlite"
 
 
-def hole_db(quelle: str | None) -> Path:
+@contextmanager
+def hole_db(quelle: str | None):
     if quelle:
-        return Path(quelle)
-    ziel = Path(tempfile.mkdtemp()) / "qso.sqlite"
-    # Ueber die Kopie arbeiten: die Station schreibt waehrenddessen weiter.
-    subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", PI, f"sudo cat {FERN}"],
-        stdout=ziel.open("wb"), check=True, timeout=120,
-    )
-    return ziel
+        yield Path(quelle)
+        return
+    with tempfile.TemporaryDirectory(prefix="ft8-qso-bilanz-") as ordner:
+        ziel = Path(ordner) / "qso.sqlite"
+        # SQLite liest einen konsistenten Schnappschuss der laufenden DB
+        # inklusive WAL. Ueber SSH geht nur die fertige Kopie.
+        kopiere = """
+import pathlib, shutil, sqlite3, sys, tempfile
+
+with tempfile.TemporaryDirectory(prefix="ft8-qso-bilanz-") as ordner:
+    kopie = pathlib.Path(ordner) / "qso.sqlite"
+    with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as quelle:
+        with sqlite3.connect(kopie) as ziel:
+            quelle.backup(ziel)
+    with kopie.open("rb") as datei:
+        shutil.copyfileobj(datei, sys.stdout.buffer)
+"""
+        with ziel.open("wb") as ausgabe:
+            subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", PI, "sudo", "-n", "python3", "-", FERN],
+                input=kopiere.encode(), stdout=ausgabe, check=True, timeout=120,
+            )
+        yield ziel
 
 
 def _token() -> str:
@@ -640,8 +656,12 @@ def main() -> int:
     ap.add_argument("--db")
     args = ap.parse_args()
 
-    db = hole_db(args.db)
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    with hole_db(args.db) as db:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return bericht(args, con)
+
+
+def bericht(args: argparse.Namespace, con: sqlite3.Connection) -> int:
     seit = f"-{args.tage} days"
 
     print(f"\n=== QSOs pro Tag (letzte {args.tage} Tage) ===")
@@ -1954,9 +1974,6 @@ def main() -> int:
                 print(f"    Fuer einen Nachweis braeuchte der unterste Bereich "
                       f"rund {noetig} Anrufe, vorhanden sind {unten[1]}.")
 
-    con.close()
-    if not args.db:
-        shutil.rmtree(db.parent, ignore_errors=True)
     print()
     return 0
 

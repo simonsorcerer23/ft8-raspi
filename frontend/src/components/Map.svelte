@@ -11,6 +11,9 @@
 
   let el;
   let map;
+  let ready = $state(false);
+  let disposed = false;
+  const requests = { dx: 0, locations: 0, heatmap: 0, muf: 0 };
   let stationLayer, workedArcLayer, liveArcLayer, dxLayer, locLayer, heatLayer, gridLayer, terminatorLayer, coverageLayer;
   let mufLayer, mufOverlay;
   let mufBlobUrl = null;      // muss beim Wechsel freigegeben werden
@@ -154,10 +157,12 @@
   }
 
   async function refreshDx() {
+    const request = ++requests.dx;
     dxLayer.clearLayers();
     if (!showDxCluster) return;
     try {
       const r = await api.dxCluster({ minutes: 30 });
+      if (disposed || request !== requests.dx || !showDxCluster) return;
       if (!r.enabled || r.spots.length === 0) return;
       // Backend reichert mit cty.dat-Country-Center (lat/lon) an. Wir
       // jittern minimal damit mehrere Spots aus demselben Land sich
@@ -185,10 +190,12 @@
   }
 
   async function refreshLocations() {
+    const request = ++requests.locations;
     locLayer.clearLayers();
     if (!showOperatingLocations) return;
     try {
       const r = await api.operatingLocations();
+      if (disposed || request !== requests.locations || !showOperatingLocations) return;
       for (const loc of r.locations) {
         const marker = L.marker([loc.lat, loc.lon], { icon: makeDot(COLOURS.loc, 18) });
         marker.bindPopup(
@@ -203,10 +210,12 @@
   }
 
   async function refreshHeatmap() {
+    const request = ++requests.heatmap;
     heatLayer.clearLayers();
     if (!showHeatmap) return;
     try {
       const r = await api.heatmap({ minutes: 360 });
+      if (disposed || request !== requests.heatmap || !showHeatmap) return;
       // Simple density: stack semi-transparent circles, no leaflet.heat dep
       for (const p of r.points) {
         const radius = 30000 + 80000 * Math.min(1, p.weight);
@@ -243,10 +252,8 @@
     map.getPane('mufPane').style.pointerEvents = 'none';
     map.on('zoomend moveend', renderGrid);
 
+    ready = true;
     mapStore.refresh();
-    refreshLocations();
-    refreshHeatmap();
-    refreshDx();
     renderGrid();
     renderTerminator();
     // HF-Propagation folgt der Tageslicht-Grenze — alle 5 min reicht.
@@ -262,14 +269,18 @@
     return () => { clearInterval(pollTimer); clearInterval(terminatorTimer); };
   });
 
-  onDestroy(() => { map?.remove(); });
+  onDestroy(() => {
+    disposed = true;
+    freeMufUrl();
+    map?.remove();
+  });
 
   $effect(() => { mapStore.data; renderStations(); });
   $effect(() => { showStations; renderStations(); });
   $effect(() => { showLiveArcs; decodeStore.items; statusStore.value.gps; renderLiveArcs(); });
-  $effect(() => { showHeatmap; refreshHeatmap(); });
-  $effect(() => { showDxCluster; refreshDx(); });
-  $effect(() => { showOperatingLocations; refreshLocations(); });
+  $effect(() => { if (ready) refreshHeatmap(); });
+  $effect(() => { if (ready) refreshDx(); });
+  $effect(() => { if (ready) refreshLocations(); });
   $effect(() => {
     if (!gridLayer) return;
     if (showGrid) gridLayer.addTo(map);
@@ -285,7 +296,7 @@
   $effect(() => {
     if (!mufLayer) return;
     if (showMuf) { mufLayer.addTo(map); renderMuf(); }
-    else { mufLayer.remove(); mufLayer.clearLayers(); mufOverlay = null; freeMufUrl(); }
+    else { requests.muf++; mufLayer.remove(); mufLayer.clearLayers(); mufOverlay = null; freeMufUrl(); }
   });
   $effect(() => {
     // Deckkraft getrennt vom Ein/Aus, sonst wuerde jede Schieberegung
@@ -302,11 +313,15 @@
 
   async function renderMuf() {
     if (!showMuf || !mufLayer) return;
+    const request = ++requests.muf;
+    let stand;
     try {
-      mufStand = await api.get('/propagation/muf-map');
+      stand = await api.get('/propagation/muf-map');
     } catch {
-      mufStand = { verfuegbar: false };
+      stand = { verfuegbar: false };
     }
+    if (disposed || !showMuf || request !== requests.muf) return;
+    mufStand = stand;
     mufLayer.clearLayers();
     mufOverlay = null;
     if (!mufStand?.verfuegbar) return;
@@ -317,10 +332,10 @@
     try {
       url = await api.blobUrl('/propagation/muf-map.png');
     } catch {
-      mufStand = { verfuegbar: false };
+      if (!disposed && request === requests.muf) mufStand = { verfuegbar: false };
       return;
     }
-    if (!showMuf) { URL.revokeObjectURL(url); return; }  // inzwischen abgeschaltet
+    if (disposed || !showMuf || request !== requests.muf) { URL.revokeObjectURL(url); return; }
     freeMufUrl();
     mufBlobUrl = url;
     mufOverlay = L.imageOverlay(
