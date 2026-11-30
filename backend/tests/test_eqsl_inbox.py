@@ -392,3 +392,33 @@ async def test_liste_wird_etwa_stuendlich_abgeglichen(monkeypatch) -> None:
     abstaende = [b - a for a, b in zip(abgleiche, abgleiche[1:])]
     assert len(abgleiche) >= 18, abgleiche
     assert max(abstaende) <= 75 * 60
+
+
+async def test_ambiguous_legacy_qsl_picture_is_not_assigned(tmp_path) -> None:
+    from types import SimpleNamespace
+    from sqlalchemy import select
+
+    from ft8_appliance.db import session_scope
+    from ft8_appliance.db.models import QslKarte
+    from ft8_appliance.db.session import create_all, init_engine
+    from ft8_appliance.runtime.orchestrator import Orchestrator
+
+    init_engine(tmp_path / "qso.sqlite")
+    await create_all(default_user_callsign="DK9XR")
+    wurzel = tmp_path / "qsl"
+    legacy = wurzel / "2026" / "EA5KB_20261130_1000_20M_FT8.jpg"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"nicht eindeutig")
+    async with session_scope() as s:
+        for index, owner in enumerate(("DK9XR", "DO3XR"), start=1):
+            key = legacy.stem if index == 1 else f"{legacy.stem}|{owner}"
+            s.add(QslKarte(id=index, schluessel=key, call="EA5KB", qso_date="20261130",
+                          time_on="1000", band="20M", mode="FT8", user_callsign=owner))
+    neu = wurzel / "DO3XR" / "2026" / "2.jpg"
+    neu.parent.mkdir(parents=True)
+    neu.write_bytes(b"eindeutig")
+    o = SimpleNamespace(qsl_verzeichnis=lambda: wurzel)
+    assert await Orchestrator._qsl_waisen_einsammeln(o) == 1
+    async with session_scope() as s:
+        bilder = list((await s.execute(select(QslKarte.datei).order_by(QslKarte.id))).scalars())
+    assert bilder == [None, "DO3XR/2026/2.jpg"]

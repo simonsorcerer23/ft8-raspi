@@ -2031,13 +2031,13 @@ class Orchestrator:
             karten = list((await s.execute(select(QslKarte))).scalars())
             legacy_anzahl: dict[str, int] = defaultdict(int)
             for k in karten:
-                legacy_anzahl[k.schluessel.replace("/", "-")] += 1
+                legacy_anzahl[k.schluessel.partition("|")[0].replace("/", "-")] += 1
             for k in karten:
                 if k.datei is not None:
                     continue
                 treffer = vorhanden.get((k.user_callsign, str(k.id)))
                 legacy = k.schluessel.replace("/", "-")
-                if treffer is None and legacy_anzahl[legacy] == 1:
+                if treffer is None and "|" not in legacy and legacy_anzahl[legacy] == 1:
                     treffer = vorhanden.get((None, legacy))
                 if not treffer:
                     continue
