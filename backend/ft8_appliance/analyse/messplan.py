@@ -362,7 +362,10 @@ MESSPLAN: tuple[Messung, ...] = (
         "aus. Sonst weiterlaufen lassen und 14 Tage spaeter erneut lesen.",
         # 27.11. gelesen: kein einziger Wechsel, der Bandwechsel ruht auf
         # Sebastians Entscheidung (Audit 14.11.). Er schob um 14 Tage.
-        lesen_ab=date(2026, 12, 10),
+        # 10.12. gelesen (MK2 + Pi 5): weiter 0 Bandwechsel in bandwechsel_log
+        # (alle 3.309 QSOs seit 12.11. auf 15 m). Sebastian 10.12. (L-6QUT):
+        # Lesetermin um 14 Tage auf 24.12. schieben.
+        lesen_ab=date(2026, 12, 24),
         danach="Sebastian entscheidet ueber den Schalter. Bleibt er an, ist er auch "
                "der Kandidat fuer die Station, sobald dort eine Mehrbandantenne ohne "
                "Abstimmung haengt. bandwechsel_log ist klein und laeuft weiter.",
@@ -403,7 +406,7 @@ MESSPLAN: tuple[Messung, ...] = (
         ab_wenn=lambda cfg: cfg.rotor.enabled and not cfg.rotor.trockenlauf,
     ),
     Messung(
-        "ft4_probe_psk", "laufend",
+        "ft4_probe_psk", "entschieden",
         "Sagt die PSK-Aktivitaet im Grossfeld voraus, ob ein FT4-Versuch QSOs bringt?",
         ("ft4_probe_log",),
         "Autopilot: FT4-Versuche gegen die PSK-Schaetzung",
@@ -415,9 +418,18 @@ MESSPLAN: tuple[Messung, ...] = (
         # 27.11. gelesen: 23 Versuche mit Schaetzung, Median 29; untere Haelfte
         # 3 von 11 mit QSO, obere 7 von 12. Unter 30, also 14 Tage weiter.
         lesen_ab=date(2026, 12, 10),
-        danach="Sebastian entscheidet ueber die Mindestschaetzung. ft4_probe_log ist "
-               "klein und laeuft weiter, damit sich die Schwelle nachpruefen laesst.",
+        danach="Keine Mindestschaetzung einfuehren; die bestehende Sperre fuer "
+               "'gar kein FT4 gemeldet' (< 5 FT4-Meldungen im Grossfeld) bleibt. "
+               "ft4_probe_log ist klein und laeuft weiter, damit sich die Lage "
+               "bei Bedarf nachpruefen laesst.",
         seit=date(2026, 11, 14),
+        ergebnis="10.12.2026 am MK2 (14.11.-10.12., 15 m): 72 Versuche mit Schaetzung "
+                 "(243 Eintraege gesamt: 73 versuch, 170 gesperrt), Median 17; untere "
+                 "Haelfte (< 17) 16 von 36 mit FT4-QSO in 20 min (44,4 %, 40 QSOs), "
+                 "obere Haelfte (>= 17) 22 von 36 (61,1 %, 88 QSOs), z = -1,42 "
+                 "(Rauschen; untere Haelfte deutlich ueber der Haelfte der oberen). "
+                 "Sebastian 10.12. (L-6QUT): keine Mindestschaetzung, Sperre behalten "
+                 "und als entschieden schliessen.",
         quelle="MK2 am 14.11.2026: sieben FT4-Versuche auf 15 m, drei davon ohne QSO "
                "(08:47, 09:22, 10:10 Ortszeit, zusammen rund 30 Minuten). Ausloeser war "
                "nur die FT8-Dichte. In vergleichbaren Stunden brachte FT4 16,7 QSOs je "
