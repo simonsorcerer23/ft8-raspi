@@ -3,6 +3,9 @@
 Alle nennenswerten Änderungen dieses Projekts. Generiert aus den
 git-Tags via `scripts/gen_changelog.sh` (Quelle: Commit-Messages).
 
+## v0.201.11 — 2026-12-13
+- FT8 und FT4 behalten verspätete Audioblöcke bei belegtem Aufholen im ALSA-Puffer
+
 ## v0.201.10 — 2026-12-13
 - FT8 und FT4 empfangen ohne künstliche Audiolücken durch schwankende ALSA-Lesezeiten
 - Bilanztests auch mit Altdatenbank und zwölf Tagen an die Teststation binden
