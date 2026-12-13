@@ -70,6 +70,7 @@ class SlotExtraction:
 class _Chunk:
     posix_start: float
     pcm: bytes  # one or more samples, S16LE mono
+    continuous: bool
 
 
 class SlotBuffer:
@@ -95,13 +96,14 @@ class SlotBuffer:
             return list(self._chunks)
 
     # ------------------------------------------------------------------ ingest
-    def feed(self, chunk_pcm: bytes, posix_start: float) -> None:
+    def feed(self, chunk_pcm: bytes, posix_start: float, continuous: bool = False) -> None:
+        """Only ALSA can assert continuity. Other sources keep exact timestamps."""
         if len(chunk_pcm) % BYTES_PER_SAMPLE != 0:
             raise ValueError("chunk size must be a multiple of 2 (S16LE)")
         if not chunk_pcm:
             return
         with self._lock:
-            self._chunks.append(_Chunk(posix_start=posix_start, pcm=chunk_pcm))
+            self._chunks.append(_Chunk(posix_start, chunk_pcm, continuous))
             self._prune(posix_start)
 
     def _prune(self, now_posix: float) -> None:
@@ -124,7 +126,8 @@ class SlotBuffer:
     ) -> SlotExtraction:
         """Cut a ``slot_seconds``-window starting at *slot_start_posix*.
 
-        Samples keep their timestamp-derived position inside the slot.
+        Anchor each slot and each new capture run to the system clock.
+        Within a run, sample counts determine the spacing of ALSA blocks.
         Missing samples stay zero at the gap. Overlapping chunks contribute
         only the samples beyond those already copied.
         """
@@ -138,11 +141,18 @@ class SlotBuffer:
         cursor = 0
         anchor_posix = slot_start_posix
 
+        previous_end: int | None = None
         for chunk in self._schnappschuss():
             position = round((chunk.posix_start - slot_start_posix) * SAMPLE_RATE_HZ)
             length = len(chunk.pcm) // BYTES_PER_SAMPLE
+            # Use a fresh UTC estimate up to the slot boundary. Once a block
+            # intersects the slot, read latency must not insert or drop PCM.
+            if (chunk.continuous and previous_end is not None
+                    and (previous_end >= 0 or position + length > 0)):
+                position = previous_end
+            previous_end = position + length
             start = max(position, cursor)
-            end = min(position + length, target_samples)
+            end = min(previous_end, target_samples)
             if start >= target_samples:
                 break
             if end <= start:

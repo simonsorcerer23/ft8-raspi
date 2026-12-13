@@ -51,9 +51,8 @@ def _geraet(device: "str | Callable[[], str | None]") -> str:
 class AlsaCapture:
     """Blocking ALSA capture from the IC-705 USB sound card.
 
-    Run :meth:`run` in a daemon thread; it pumps chunks into the
-    *sink* callback with a wall-clock timestamp marking when the FIRST
-    sample of the chunk hit the kernel buffer.
+    The sink receives PCM, the estimated time of its first sample, and
+    whether it continues the last block without a capture interruption.
 
     On error or device disconnect, the thread restarts after a short
     cool-off — typical of USB hot-unplug scenarios in the field.
@@ -61,7 +60,7 @@ class AlsaCapture:
 
     def __init__(
         self,
-        sink: Callable[[bytes, float], None],
+        sink: Callable[[bytes, float, bool], None],
         *,
         device: "str | Callable[[], str | None]" = "default",
         sample_rate: int = SAMPLE_RATE_HZ,
@@ -114,19 +113,27 @@ class AlsaCapture:
                     log.info("ALSA capture open device=%s rate=%d", geraet, self.sample_rate)
                 fehler_seit = 0.0
                 backoff = 1.0
+                previous_end: float | None = None
                 while not self._stop.is_set():
                     length, data = pcm.read()
                     if length <= 0:
-                        # underrun / overrun
+                        if length < 0:  # ALSA xrun, even if the clock barely moved
+                            previous_end = None
                         continue
-                    # POSIX timestamp of *now* approximates the end of the
-                    # period; shift back by length/rate to estimate the
-                    # first-sample timestamp.
+                    # Completion times jitter with scheduling. Keep the UTC
+                    # estimate for each slot anchor, but break continuity on
+                    # a clock jump of more than half a nominal ALSA period.
                     now = time.time()
                     chunk_start = now - length / self.sample_rate
+                    continuous = (
+                        previous_end is not None
+                        and abs(chunk_start - previous_end) <= self.period_frames / (2 * self.sample_rate)
+                    )
                     try:
-                        self.sink(data, chunk_start)
+                        self.sink(data, chunk_start, continuous)
+                        previous_end = now
                     except Exception:
+                        previous_end = None
                         log.exception("capture sink raised")
                 pcm.close()
             except Exception as exc:

@@ -74,7 +74,7 @@ def test_aufnahme_wartet_auf_die_karte_und_oeffnet_sie_dann(monkeypatch) -> None
     monkeypatch.setattr(alsa_io, "_ALSA_AVAILABLE", True)
     monkeypatch.setattr(alsa_io, "alsaaudio", SimpleNamespace(
         PCM=_Pcm, PCM_CAPTURE=0, PCM_NORMAL=0, PCM_FORMAT_S16_LE=0), raising=False)
-    aufnahme = alsa_io.AlsaCapture(sink=lambda d, t: None, device=lambda: da["name"])
+    aufnahme = alsa_io.AlsaCapture(sink=lambda d, t, continuous: None, device=lambda: da["name"])
     monkeypatch.setattr(aufnahme._stop, "wait", lambda s: time.sleep(0.02))
     aufnahme.start()
     try:
