@@ -218,18 +218,19 @@ class _Station(BaseHTTPRequestHandler):
         pass
 
 
-def _laufe(db: Path) -> str:
+def _laufe(db: Path, *, tage: int = 7) -> str:
     server = HTTPServer(("127.0.0.1", 0), _Station)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     umgebung = {**os.environ, "FT8_PI": f"http://127.0.0.1:{server.server_port}",
                 "FT8_TOKEN": "test"}
     try:
         r = subprocess.run(
-            [sys.executable, str(SKRIPT), "--db", str(db), "--tage", "7"],
+            [sys.executable, str(SKRIPT), "--db", str(db), "--tage", str(tage)],
             capture_output=True, text=True, timeout=180, env=umgebung,
         )
     finally:
         server.shutdown()
+        server.server_close()
     assert r.returncode == 0, r.stderr[-2000:]
     return r.stdout
 
@@ -408,8 +409,6 @@ def test_alte_datenbank_ohne_junge_spalten(tmp_path) -> None:
     Abschnitt ab — die sechzehn davor waren mit umsonst gerechnet.
     """
     import sqlite3
-    import subprocess
-    import sys
 
     db = tmp_path / "alt.sqlite"
     _baue_db(db)
@@ -430,12 +429,7 @@ def test_alte_datenbank_ohne_junge_spalten(tmp_path) -> None:
     con.commit()
     con.close()
 
-    res = subprocess.run(
-        [sys.executable, str(SKRIPT), "--db", str(db)],
-        capture_output=True, text=True,
-    )
-    assert res.returncode == 0, f"Bilanz brach ab:\n{res.stderr[-2000:]}"
-    assert "Datenbasis" in res.stdout, "Lauf endete vorzeitig"
+    assert "Datenbasis" in _laufe(db), "Lauf endete vorzeitig"
 
 
 def test_warnt_bei_zu_kurzer_messzeit(ausgabe) -> None:
@@ -501,12 +495,7 @@ def test_sonnenfluss_wartet_auf_genug_tage(ausgabe) -> None:
 def test_sonnenfluss_wird_ab_zehn_tagen_gerechnet(tmp_path_factory) -> None:
     db = tmp_path_factory.mktemp("bilanz_lang") / "qso.sqlite"
     _baue_db(db)
-    r = subprocess.run(
-        [sys.executable, str(SKRIPT), "--db", str(db), "--tage", "12"],
-        capture_output=True, text=True, timeout=180,
-    )
-    assert r.returncode == 0, r.stderr[-2000:]
-    zeile = _zeile(r.stdout, "=== Umgebung", "Sonnenfluss gegen Empfangsberichte")
+    zeile = _zeile(_laufe(db, tage=12), "=== Umgebung", "Sonnenfluss gegen Empfangsberichte")
     assert "r=" in zeile, zeile
 
 
