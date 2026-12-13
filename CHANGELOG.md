@@ -3,6 +3,10 @@
 Alle nennenswerten Änderungen dieses Projekts. Generiert aus den
 git-Tags via `scripts/gen_changelog.sh` (Quelle: Commit-Messages).
 
+## v0.201.10 — 2026-12-13
+- FT8 und FT4 empfangen ohne künstliche Audiolücken durch schwankende ALSA-Lesezeiten
+- Bilanztests auch mit Altdatenbank und zwölf Tagen an die Teststation binden
+
 ## v0.201.9 — 2026-12-13
 - Frequenzwarnung beim Wechsel FT8/FT4 erst nach dem eigenen Dialwechsel auswerten
 - chore(messplan): ft4_probe_psk entschieden, autopilot_psk auf 24.12. geschoben (Sebastian 10.12., L-6QUT)
