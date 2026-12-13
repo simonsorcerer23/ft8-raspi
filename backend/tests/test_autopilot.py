@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
+
+import pytest
 
 from ft8_appliance.config import (
     AntennaConfig,
@@ -270,6 +273,110 @@ async def test_autopilot_primes_ft4_probe_timer_after_restart() -> None:
 
     assert orch._autopilot_last_switch_at > 0
     assert orch.config.operating.mode == "FT4"
+
+
+@pytest.fixture
+def active_station(tmp_path):
+    orch = _orch(_cfg())
+    orch._runtime_state_path = tmp_path / "runtime.json"
+    orch._freq_tamper_reconciled = True
+    orch._boot_dial_reconcile_done = True
+    orch._last_active_band = "15m"
+    orch.state_machine.ctx.auto_answer = True
+    orch._notify_freq_tamper = AsyncMock()
+    return orch
+
+
+async def _poll_dial(orch, hz):
+    # Einen Durchlauf des echten Polls bis zur ersten Pause auswerten.
+    sample = RigSnapshot(freq_hz=hz, ptt=False)
+    orch.rig.snapshot.return_value = sample
+    poll = asyncio.create_task(orch._rig_poll_loop())
+    try:
+        await asyncio.sleep(0)
+        assert orch._last_rig is sample
+    finally:
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+
+
+@pytest.mark.parametrize("old,new,previous,target", [
+    ("FT8", "FT4", 21_074_000, 21_140_000),
+    ("FT4", "FT8", 21_140_000, 21_074_000),
+])
+async def test_autopilot_old_dial_during_change(active_station, old, new, previous, target):
+    orch = active_station
+    orch.config.operating.mode = old
+    orch._last_rig = RigSnapshot(freq_hz=previous)
+
+    async def setting(hz):
+        assert hz == target and orch.config.operating.mode == new
+        await _poll_dial(orch, previous)
+        orch._notify_freq_tamper.assert_not_called()
+        assert orch._dial_set_at == 0
+
+    orch.rig.set_freq.side_effect = setting
+    await orch._apply_autopilot_target("15m", new, "test")
+    await _poll_dial(orch, previous)
+    await _poll_dial(orch, target)
+    orch._notify_freq_tamper.assert_not_called()
+
+
+async def test_autopilot_other_frequency_still_warns(active_station):
+    orch = active_station
+    orch._last_rig = RigSnapshot(freq_hz=21_074_000)
+
+    async def setting(hz):
+        await _poll_dial(orch, 21_074_101)
+        orch._notify_freq_tamper.assert_awaited_once()
+
+    orch.rig.set_freq.side_effect = setting
+    await orch._apply_autopilot_target("15m", "FT4", "test")
+
+
+async def test_autopilot_stalled_change_expires_on_previous_band(active_station, monkeypatch):
+    orch = active_station
+    orch._last_rig = RigSnapshot(freq_hz=21_074_000)
+    now = time.monotonic()
+
+    async def setting(hz):
+        assert hz == 14_080_000
+        await _poll_dial(orch, 21_074_000)
+        orch._notify_freq_tamper.assert_not_called()
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "monotonic", lambda: now + 16)
+            await _poll_dial(orch, 21_074_000)
+        orch._notify_freq_tamper.assert_awaited_once()
+
+    orch.rig.set_freq.side_effect = setting
+    await orch._apply_autopilot_target("20m", "FT4", "test")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_autopilot_aborted_change_does_not_hide_drift(active_station, failure):
+    orch = active_station
+    orch._last_rig = RigSnapshot(freq_hz=21_074_000)
+    orch.rig.set_freq.side_effect = failure()
+    with pytest.raises(failure):
+        await orch._apply_autopilot_target("15m", "FT4", "test")
+    await _poll_dial(orch, 21_074_000)
+    orch._notify_freq_tamper.assert_awaited_once()
+
+
+async def test_persistent_drift_warns_once_after_echo_grace(active_station):
+    orch = active_station
+    orch._last_rig = RigSnapshot(freq_hz=21_074_000)
+    await orch._apply_autopilot_target("15m", "FT4", "test")
+    await _poll_dial(orch, 21_074_000)
+    orch._notify_freq_tamper.assert_not_called()
+    orch._dial_set_at -= 6
+    await _poll_dial(orch, 21_074_000)
+    await _poll_dial(orch, 21_074_000)
+    orch._notify_freq_tamper.assert_awaited_once()
+    await _poll_dial(orch, 21_140_000)
+    await _poll_dial(orch, 21_074_000)
+    assert orch._notify_freq_tamper.await_count == 2
 
 
 def test_frequency_tamper_suppressed_during_boot_reconciliation() -> None:

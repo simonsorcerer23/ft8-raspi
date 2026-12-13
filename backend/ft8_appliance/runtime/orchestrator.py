@@ -750,6 +750,8 @@ class Orchestrator:
     # vom vorherigen Autopilot-Run bereits auf FT8-Dial steht. Erst nach der
     # ersten Mode/Dial-Reconciliation darf Frequenz-Tamper pushen.
     FREQ_TAMPER_BOOT_GRACE_S: typing.ClassVar[float] = 20.0
+    # Bisheriger Solldial, neuer Solldial auf demselben Band, Ablauf (monoton).
+    _autopilot_dial_transition: tuple[int, int, float] | None = field(default=None, init=False)
     _freq_tamper_reconciled: bool = field(default=False, init=False)
     _freq_tamper_reconcile_deadline: float = field(
         default_factory=lambda: time.monotonic() + 20.0,
@@ -4063,29 +4065,46 @@ class Orchestrator:
         if target_khz is None:
             return
         old_mode = self._valid_digital_mode(self.config.operating.mode)
-        self.config.operating.mode = target_mode
-        await self._sync_digital_mode_runtime(old_mode, target_mode, reason)
-        if old_mode != target_mode:
-            self._maybe_persist_runtime_state(force=True)
+        # Der Poll sieht die neue Betriebsart schon, waehrend der Dialbefehl
+        # noch auf die Sendepause wartet. Nur den bisherigen Solldial dulden,
+        # auch beim gleichzeitigen Bandwechsel auf dem bisherigen Band.
+        transition = None
+        if old_mode != target_mode and self._last_rig is not None:
+            band = self._band_for_rig_freq(self._last_rig.freq_hz)
+            if band is not None:
+                old_khz = band.freq_for_mode(old_mode)
+                new_khz = band.freq_for_mode(target_mode)
+                if old_khz is not None and new_khz is not None:
+                    transition = (old_khz * 1000, new_khz * 1000, time.monotonic() + 15.0)
+                    self._autopilot_dial_transition = transition
+        try:
+            self.config.operating.mode = target_mode
+            await self._sync_digital_mode_runtime(old_mode, target_mode, reason)
+            if old_mode != target_mode:
+                self._maybe_persist_runtime_state(force=True)
 
-        target_hz = target_khz * 1000
-        current_hz = self._last_rig.freq_hz if self._last_rig else None
-        # Bei einem Moduswechsel den Dial immer setzen, auch wenn der
-        # Schnappschuss ihn schon dort sieht: Der kann aelter sein als der
-        # letzte eigene Frequenzbefehl. Dieselbe Frequenz noch einmal zu
-        # setzen kostet nichts.
-        if current_hz != target_hz or old_mode != target_mode:
+            target_hz = target_khz * 1000
+            current_hz = self._last_rig.freq_hz if self._last_rig else None
+            # Bei einem Moduswechsel den Dial immer setzen, auch wenn der
+            # Schnappschuss ihn schon dort sieht: Der kann aelter sein als der
+            # letzte eigene Frequenzbefehl. Dieselbe Frequenz noch einmal zu
+            # setzen kostet nichts.
+            if current_hz == target_hz and old_mode == target_mode:
+                return
             self._betrieb_gewechselt()
             log.info(
                 "autopilot: set dial %s/%s -> %d Hz (%s)",
                 target_band, target_mode, target_hz, reason,
             )
             await self.handle_set_freq(target_hz)
-            if hasattr(self.decode_source, "band_hint"):
-                try:
-                    self.decode_source.band_hint = target_band
-                except Exception:
-                    pass
+        finally:
+            if self._autopilot_dial_transition is transition:
+                self._autopilot_dial_transition = None
+        if hasattr(self.decode_source, "band_hint"):
+            try:
+                self.decode_source.band_hint = target_band
+            except Exception:
+                pass
 
     async def _ensure_dial_matches_mode(self, reason: str) -> None:
         """Stell Rig-Dial auf die mode-passende Sub-Band-Freq.
@@ -7129,7 +7148,12 @@ class Orchestrator:
         expected_hz: int,
         band_name: str,
     ) -> bool:
-        """Gate frequency-tamper pushes until boot mode/dial state settled."""
+        """Warte beim Booten und beim eigenen Moduswechsel auf den Dial."""
+        if self._autopilot_dial_transition is not None:
+            previous, target, deadline = self._autopilot_dial_transition
+            if (expected_hz == target and abs(actual_hz - previous) <= 100
+                    and time.monotonic() < deadline):
+                return False
         if self._freq_tamper_reconciled:
             return True
 
@@ -9470,6 +9494,10 @@ class Orchestrator:
                         band.name,
                     ) or not self._station_aktiv():
                         pass
+                    elif abs(delta_hz) > 100 and time.time() - self._dial_set_at < 5.0:
+                        # Ein altes Echo ist noch kein gemeldeter Drift. Bleibt
+                        # es bestehen, muss der erste Poll nach 5 s warnen.
+                        pass
                     elif abs(delta_hz) > 100:
                         last = getattr(self, "_last_logged_drift_hz", None)
                         if last is None or abs(delta_hz - last) > 50:
@@ -9480,23 +9508,10 @@ class Orchestrator:
                             # ntfy-Push beim ERSTEN Verlassen des
                             # Toleranzfensters — nicht bei jedem Drift-
                             # Sprung (sonst Spam beim Tunen).
-                            # Sebastian v0.5.2: Skippe Push wenn wir
-                            # selbst gerade per handle_set_freq die
-                            # Frequenz gesetzt haben (< 5s zurueck).
-                            # Der rig-poll sieht oft noch die ALTE
-                            # Freq und feuert sonst False-Positive
-                            # nach jedem Mode-Switch FT8<->FT4.
-                            self_set_age = time.time() - self._dial_set_at
-                            recently_self_set = self_set_age < 5.0
-                            if last is None and not recently_self_set:
+                            if last is None:
                                 asyncio.create_task(self._notify_freq_tamper(
                                     actual_hz, expected_hz, band,
                                 ), name="freq-tamper-push")
-                            elif last is None and recently_self_set:
-                                log.info(
-                                    "freq-tamper-push skipped: self-set %.1fs ago",
-                                    self_set_age,
-                                )
                             self._last_logged_drift_hz = delta_hz
                     else:
                         if getattr(self, "_last_logged_drift_hz", None) is not None:
