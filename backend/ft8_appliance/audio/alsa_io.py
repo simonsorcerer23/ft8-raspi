@@ -113,27 +113,21 @@ class AlsaCapture:
                     log.info("ALSA capture open device=%s rate=%d", geraet, self.sample_rate)
                 fehler_seit = 0.0
                 backoff = 1.0
-                previous_end: float | None = None
+                continuous = False
                 while not self._stop.is_set():
                     length, data = pcm.read()
                     if length <= 0:
                         if length < 0:  # ALSA xrun, even if the clock barely moved
-                            previous_end = None
+                            continuous = False
                         continue
-                    # Completion times jitter with scheduling. Keep the UTC
-                    # estimate for each slot anchor, but break continuity on
-                    # a clock jump of more than half a nominal ALSA period.
-                    now = time.time()
-                    chunk_start = now - length / self.sample_rate
-                    continuous = (
-                        previous_end is not None
-                        and abs(chunk_start - previous_end) <= self.period_frames / (2 * self.sample_rate)
-                    )
+                    # Hand off immediately. Only the slot reader can tell
+                    # whether a late block was followed by a catch-up burst.
+                    chunk_start = time.time() - length / self.sample_rate
                     try:
                         self.sink(data, chunk_start, continuous)
-                        previous_end = now
+                        continuous = True
                     except Exception:
-                        previous_end = None
+                        continuous = False
                         log.exception("capture sink raised")
                 pcm.close()
             except Exception as exc:

@@ -29,6 +29,8 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
+from .alsa_io import PERIOD_FRAMES
+
 SAMPLE_RATE_HZ = 12_000
 SLOT_SECONDS = 15
 SAMPLES_PER_SLOT = SAMPLE_RATE_HZ * SLOT_SECONDS  # 180 000 (FT8)
@@ -71,6 +73,29 @@ class _Chunk:
     posix_start: float
     pcm: bytes  # one or more samples, S16LE mono
     continuous: bool
+
+
+def _catch_up(chunks: list[_Chunk], index: int, lag: int) -> int:
+    """Last block of a short ALSA backlog, or -1 for an unconfirmed gap."""
+    first = chunks[index]
+    # MK2 buffers four periods. Require full blocks, a shrinking backlog
+    # and a return within 1/8 period (~11 ms) of the pre-stall clock.
+    if lag > 3 * PERIOD_FRAMES or len(first.pcm) != PERIOD_FRAMES * BYTES_PER_SAMPLE:
+        return -1
+    expected = first.posix_start - lag / SAMPLE_RATE_HZ
+    for j in range(index + 1, min(index + 4, len(chunks))):
+        block = chunks[j]
+        if (not block.continuous or len(block.pcm) != len(first.pcm)
+                or block.posix_start < chunks[j - 1].posix_start):
+            break
+        expected += PERIOD_FRAMES / SAMPLE_RATE_HZ
+        remaining = round((block.posix_start - expected) * SAMPLE_RATE_HZ)
+        if abs(remaining) <= PERIOD_FRAMES // 8:
+            return j
+        if remaining < 0 or remaining >= lag:
+            break
+        lag = remaining
+    return -1
 
 
 class SlotBuffer:
@@ -141,13 +166,30 @@ class SlotBuffer:
         cursor = 0
         anchor_posix = slot_start_posix
 
+        chunks = self._schnappschuss()
         previous_end: int | None = None
-        for chunk in self._schnappschuss():
+        clock_end: int | None = None
+        catch_up_end = -1
+        for i, chunk in enumerate(chunks):
             position = round((chunk.posix_start - slot_start_posix) * SAMPLE_RATE_HZ)
             length = len(chunk.pcm) // BYTES_PER_SAMPLE
+            continuous = chunk.continuous
+            next_clock_end = position + length
+            if continuous and clock_end is not None:
+                delta = position - clock_end
+                if i > catch_up_end and delta > PERIOD_FRAMES // 2:
+                    catch_up_end = _catch_up(chunks, i, delta)
+                if i <= catch_up_end:
+                    # Correct the anchor too if the burst crosses a slot.
+                    position = clock_end
+                    if i < catch_up_end:
+                        next_clock_end = position + length
+                elif abs(delta) > PERIOD_FRAMES // 2:
+                    continuous = False
+            clock_end = next_clock_end
             # Use a fresh UTC estimate up to the slot boundary. Once a block
             # intersects the slot, read latency must not insert or drop PCM.
-            if (chunk.continuous and previous_end is not None
+            if (continuous and previous_end is not None
                     and (previous_end >= 0 or position + length > 0)):
                 position = previous_end
             previous_end = position + length
