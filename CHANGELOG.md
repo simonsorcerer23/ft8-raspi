@@ -3,6 +3,22 @@
 Alle nennenswerten Änderungen dieses Projekts. Generiert aus den
 git-Tags via `scripts/gen_changelog.sh` (Quelle: Commit-Messages).
 
+## v0.201.9 — 2026-12-13
+- Frequenzwarnung beim Wechsel FT8/FT4 erst nach dem eigenen Dialwechsel auswerten
+- chore(messplan): ft4_probe_psk entschieden, autopilot_psk auf 24.12. geschoben (Sebastian 10.12., L-6QUT)
+- Clear stale transmit locator after a configuration change
+- Close remaining FT8 audit gaps in configuration, logging and runtime
+- Keep ambiguous legacy eQSL photos out of operator recovery
+- Disambiguate UK and neighbouring countries in GPS country lookup
+- Keep blocking system probes out of the slot loop and make rollback safe
+- Isolate WLAN profiles and repair workstation and UI audit findings
+- Synchronize decoder and transmit decisions and isolate operator data
+- Verify closing and CQ in separate orchestrator slots
+- Keep periodic CQ scheduling after reserving closing slots
+- Verify SQLite backup before rotation and fix frontend lifecycle
+- Make transmit playback independent and harden logbook and API paths
+- Sendeaufträge vor PTT erneut absichern und Konfigurationsdaten schützen
+
 ## v0.201.5 — 2026-11-28
 - fix: der Dienstbenutzer darf nmcli nicht mehr frei aufrufen, nur noch das feste Hilfsskript /usr/local/sbin/ft8-wlan mit fuenf Aktionen, das nur WLAN-Profile aendert und jede Eingabe prueft; bis jetzt liess sich mit "nmcli connection add|modify|delete|up *" jede Verbindung umbauen, auch die kabelgebundene (Audit 28.11.); das WLAN-Passwort geht ueber stdin statt in die Prozessliste; frontend/jsconfig.json angelegt, npm run check laeuft wieder (0 Fehler)
 
