@@ -124,7 +124,7 @@ Der MK2-Pi spricht ihn über das Netz an (`rotor.host`).
   Stunde läuft). Dazu WLAN-Stromsparen aus
   (`/etc/NetworkManager/conf.d/90-wlan-stromsparen-aus.conf`).
 
-  **Diagnose im Skript, Einspielung am Zero noch offen (17.12.2026).**
+  **Passive Diagnose am Zero seit 17.12.2026.**
   Eine Antwort des Routers belegt nur diesen Weg. Bleibt bei steigendem
   Empfang der Multicast-Zähler über zwei aufeinanderfolgende Messungen
   gleich und ist der letzte Gruppenschlüsselwechsel in der letzten Stunde
@@ -136,6 +136,15 @@ Der MK2-Pi spricht ihn über das Netz an (`rotor.host`).
   belegte keine Erholung. Bei beiden beobachteten Vorfällen antwortete
   der Pi nach dem nächsten erfolgreichen Gruppenwechsel wieder im LAN
   und der Multicast-Zähler stieg.
+
+  Der Zero lief vor der Änderung noch mit der Netzwache aus `3cd68e2`.
+  Aus `9097517` wurde nur der Diagnoseanteil auf diese Fassung übertragen
+  (SHA-256 `22d4e4d08100a6bbb0dfb29b7b1f147e3e11d3bfa2ef584c21501f686f9a5e2f`).
+  Zum Nachvollziehen den Patch aus
+  `git diff 3dbe5b1 9097517 -- deploy/rotor/ft8-rotor-netzwache.sh`
+  auf die Datei aus `3cd68e2` anwenden. Ein Kopieren der gesamten
+  Repository-Fassung würde auch die Wiederholungen bei Routerausfall
+  in der ersten Stunde nach dem Start verändern.
 
 In den Schritten unten heißt „am MK2-Pi“ für `rotctld` dann „am Zero“,
 und die Handprüfung läuft vom MK2-Pi aus gegen `ft8-rotor` statt
