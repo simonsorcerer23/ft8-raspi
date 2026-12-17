@@ -110,11 +110,11 @@ Der MK2-Pi spricht ihn über das Netz an (`rotor.host`).
   aus, bis das ERC am USB hängt.
 - nftables: Port 4533 nur vom MK2-Pi (192.168.1.175) und über
   `tailscale0`; sonst nur SSH, mDNS, DHCP.
-- `wpasupplicant` ist auf 2:2.10-24 festgehalten (`apt-mark hold`):
-  2:2.10-24+rpt3 meldet SAE an NetworkManager, und der WLAN-Chip des
-  Zero 2 W scheitert im WPA2/WPA3-Netz dann mit „Authentication timed
-  out“. Hold erst lösen, wenn Raspberry Pi das behoben hat
-  (`/var/local/ft8-rotor/LIESMICH`).
+- Für `wpasupplicant` schließt APT die Quelle `archive.raspberrypi.com` mit
+  Priorität −1 aus. Am 17.12.2026 waren installierte Version und Kandidat
+  `2:2.10-24+deb13u2`. Die Variante `+rpt3` meldete SAE an NetworkManager,
+  danach scheiterte die Anmeldung im WPA2/WPA3-Netz. Zum Prüfen
+  `apt-cache policy wpasupplicant` verwenden. Der frühere Hold ist aufgehoben.
 - Netzwache seit 2026-11-25 (`deploy/rotor/`): Am 24.11. um 12:41 stürzte
   der WLAN-Chip ab („brcmf … bus is down“, „mmc1: card 0001 removed“),
   wlan0 kam nicht zurück, und der Zero lief 22 Stunden ohne Netz. Der
@@ -123,6 +123,19 @@ Der MK2-Pi spricht ihn über das Netz an (`rotor.host`).
   startet nach 15 Minuten ohne Netz neu (nur wenn der Zero schon eine
   Stunde läuft). Dazu WLAN-Stromsparen aus
   (`/etc/NetworkManager/conf.d/90-wlan-stromsparen-aus.conf`).
+
+  **Diagnose im Skript, Einspielung am Zero noch offen (17.12.2026).**
+  Eine Antwort des Routers belegt nur diesen Weg. Bleibt bei steigendem
+  Empfang der Multicast-Zähler über zwei aufeinanderfolgende Messungen
+  gleich und ist der letzte Gruppenschlüsselwechsel in der letzten Stunde
+  gescheitert, schreibt die Netzwache einen Prüfhinweis ins Journal.
+  Sie löst dafür keine Wiederherstellung aus. Zur Gegenprobe im LAN die
+  ARP-Auflösung und Erreichbarkeit von CT 247 prüfen. Am 17.12. hatte
+  der Mint noch einen Nachbareintrag und erreichte den Pi, während die
+  Auflösung von CT 247 scheiterte. Ein Wechsel des Zugangspunkts allein
+  belegte keine Erholung. Bei beiden beobachteten Vorfällen antwortete
+  der Pi nach dem nächsten erfolgreichen Gruppenwechsel wieder im LAN
+  und der Multicast-Zähler stieg.
 
 In den Schritten unten heißt „am MK2-Pi“ für `rotctld` dann „am Zero“,
 und die Handprüfung läuft vom MK2-Pi aus gegen `ft8-rotor` statt
