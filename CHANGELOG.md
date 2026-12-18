@@ -3,6 +3,11 @@
 Alle nennenswerten Änderungen dieses Projekts. Generiert aus den
 git-Tags via `scripts/gen_changelog.sh` (Quelle: Commit-Messages).
 
+## v0.201.12 — 2026-12-18
+- Standby ohne Dauer-Push: 'Auto-Modus inaktiv' einmal je Leerlauf statt alle 15 min, 'Sendesperre haengt' nur bei laufendem Hunting oder Auto-CQ
+- Rotor: Stand der installierten Diagnose und unveränderte Wiederherstellung festhalten
+- Rotor: GTK-Fehler und stillstehenden Multicast bei erreichbarem Router gesondert melden
+
 ## v0.201.11 — 2026-12-13
 - FT8 und FT4 behalten verspätete Audioblöcke bei belegtem Aufholen im ALSA-Puffer
 
