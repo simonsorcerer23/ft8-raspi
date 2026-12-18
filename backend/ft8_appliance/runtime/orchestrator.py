@@ -948,6 +948,8 @@ class Orchestrator:
     _lock_seit: float | None = field(default=None, init=False)
     _lock_heilungen: list[float] = field(default_factory=list, init=False)
     _lock_push_at: float = field(default=0.0, init=False)
+    # Mode-Watchdog Fall 2 hat fuer den laufenden Leerlauf schon erinnert.
+    _leerlauf_erinnert: bool = field(default=False, init=False)
     # Bis zur ersten echten Hardware-Messung — s. _loese_startsperre.
     _erste_hw_messung_offen: bool = field(default=True, init=False)
     # Seit wann fehlt der SWR-Wert, obwohl gesendet wird? s. _buche_swr.
@@ -6850,6 +6852,12 @@ class Orchestrator:
         """Push aufs Handy — hoechstens stuendlich, damit es nicht nervt."""
         if "rig_link_guard" in grund and self._rig_am_usb() is False:
             return      # Rig ist aus; das ist gemeldet (s. _melde_rig_weg)
+        # Bewusster Standby (weder Hunting noch Auto-CQ): die Sperre haelt
+        # nichts auf, was der Betreiber will. Am 18.12.2026 kam am
+        # abgestellten MK2 sonst stuendlich „Sendesperre haengt“.
+        ctx = self.state_machine.ctx
+        if not (getattr(ctx, "auto_answer", False) or getattr(ctx, "auto_cq", False)):
+            return
         jetzt = time.monotonic()
         if jetzt - self._lock_push_at < 3600.0:
             return
@@ -6868,6 +6876,23 @@ class Orchestrator:
             )
         except Exception as exc:
             log.debug("Sperr-Push nicht zugestellt: %s", exc)
+
+    def _leerlauf_erinnerung_faellig(
+        self, is_active: bool, idle_min: float, watchdog_min: int,
+    ) -> bool:
+        """Fall 2 des Mode-Watchdogs: einmal je Leerlauf erinnern, nicht im 15-Minuten-Takt.
+
+        Bis 18.12.2026 setzte jeder Push die Leerlaufzeit zurueck, ein bewusst
+        abgestellter Pi (Antenne kaputt) meldete sich so alle 15 min. Erst wenn
+        wieder ein Auto-Modus lief, darf der naechste Leerlauf erneut erinnern.
+        """
+        if is_active:
+            self._leerlauf_erinnert = False
+            return False
+        if self._leerlauf_erinnert or idle_min <= watchdog_min:
+            return False
+        self._leerlauf_erinnert = True
+        return True
 
     async def _mode_watchdog_loop(self) -> None:
         """Push eine ntfy-Notification wenn der Mode hängt.
@@ -6941,14 +6966,13 @@ class Orchestrator:
                 # watchdog_min — Erinnerung dass der Pi sinnlos da steht.
                 # (Sebastian-Wunsch: ping wenn boot_mode=off vergessen)
                 idle_min = (now_t - last_active_at) / 60
-                if not is_active and idle_min > watchdog_min:
+                if self._leerlauf_erinnerung_faellig(is_active, idle_min, watchdog_min):
                     await self._send_mode_alert(
                         ntfy,
                         _t("push.mode_idle_long", min=f"{idle_min:.0f}"),
                         "off",
                     )
                     last_alert_at = now_t
-                    last_active_at = now_t  # reset gegen Spam
                     continue
 
                 # Fall 3: Wir sind aktiv, hatten aber lange keine Decodes
