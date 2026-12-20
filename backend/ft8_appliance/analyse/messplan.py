@@ -548,7 +548,7 @@ MESSPLAN: tuple[Messung, ...] = (
         quelle="Befund 21.09.: 76 000 Empfangsberichte gingen bis dahin nur auf die Webseite",
     ),
     Messung(
-        "swr_verlauf", "laufend",
+        "swr_verlauf", "dauerhaft",
         "Fruehwarnung: veraendert sich das SWR schleichend?",
         ("swr_log",),
         "Umgebung: erklaert sie, wann es laeuft und wann nicht?",
@@ -568,11 +568,15 @@ MESSPLAN: tuple[Messung, ...] = (
         # CAT-Weg zu grob ist — das zeigt nur das Display beim Senden.
         # 27.11.2026 am MK2: 576 Messungen, alle 1,00. Display noch nicht
         # angesehen, Sebastian schob um 14 Tage.
-        lesen_ab=date(2026, 12, 11),
-        danach="Bewegt sich die Reihe ohne Tuner (Regen, Frost, Wind), misst sie "
-               "und bleibt als Fruehwarnung. Steht sie weiter auf exakt 1,00, "
-               "am Display nachsehen: echter Wert dort heisst CAT-Abruf reparieren, "
-               "auch dort 1:1 heisst die Antenne ist so gut — dann bleibt die Reihe.",
+        # 20.12.2026 gelesen: 3091 Messungen seit 12.11., 3090-mal 1,00 und am
+        # 18.12. 14:01 UTC einmal 4,85 (15 m, Tuner aus); der Schutz schaltete
+        # ab, Station seither im Standby (Antenne in Klaerung). Der CAT-Weg
+        # liefert also echte Werte, der Blick aufs Display entfaellt. Nicht
+        # belegt bleibt, wie fein er nahe 1,0 aufloest: Dem Ausschlag ging
+        # kein Anstieg voraus, als schleichende Warnung hat die Reihe sich
+        # noch nicht bewaehrt.
+        danach="Reihe bleibt: Sie misst und hat am 18.12.2026 einen Ausschlag "
+               "gezeigt. Nach geklaerter Antenne beginnt die Grundlinie neu.",
         seit=date(2026, 9, 12),
         quelle="Befund 21.09.: blinder Sensor, von der Bilanz als 'unauffaellig' gefuehrt",
     ),
