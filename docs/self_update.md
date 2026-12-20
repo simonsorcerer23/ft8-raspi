@@ -6,9 +6,11 @@ Für historische Begründungen siehe commit-history.
 
 ## TL;DR
 
-1. **Du auf Workstation:** `./scripts/release.sh v0.1.5` → frontend
-   wird gebaut, static/ committed, `_version.py` aktualisiert,
-   Tag erstellt, gepusht.
+1. **Du auf Workstation:** `./scripts/release.sh v0.1.5` → legt über
+   `arbeitskopie.py` eine saubere Arbeitskopie auf `origin/main` an, baut
+   Frontend, committet `static/` + `_version.py` + `CHANGELOG.md`, gibt nach
+   `origin/main` ab, signiert + pusht den Tag und entfernt die Arbeitskopie
+   sofort wieder.
 2. **Jede Station** holt sich den neuen Tag binnen ~10 min via
    `ft8-self-update.timer`. Signaturprüfung, Wartemodus, checkout,
    sync system-files (units + sudoers), panic-stop, restart, health-probe.
@@ -20,7 +22,7 @@ Für historische Begründungen siehe commit-history.
 
 | Pfad | Rolle |
 |---|---|
-| `scripts/release.sh` | Workstation-Side: Sanity-Checks + Frontend-Build + commit static/ + `_version.py` + tag + push |
+| `scripts/release.sh` | Workstation-Side: Sanity-Checks + `arbeitskopie.py` (anlegen/abgeben/entfernen) + Frontend-Build + commit static/ + `_version.py` + tag + push |
 | `scripts/self-update.sh` | Pi-Side: poll + idle-check + panic + checkout + unit-sync + restart + health-probe + rollback |
 | `deploy/systemd/*.service.in` | Templates fuer systemd-Units; `install.sh` rendert User/Pfade konkret |
 | `/etc/ft8-appliance/install.env` | Persistierter App-User/App-Pfad fuer Self-Update-Rendering |

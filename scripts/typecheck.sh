@@ -12,20 +12,34 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$(dirname "$0")/../backend"
+BACKEND_DIR="$(cd "$(dirname "$0")/../backend" && pwd)"
+cd "$BACKEND_DIR"
 BASELINE="../scripts/mypy_baseline.txt"
-MYPY=".venv/bin/python -m mypy"
+
+PYTHON_BIN="${FT8_PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+    if [[ -x .venv/bin/python ]]; then
+        PYTHON_BIN=".venv/bin/python"
+    else
+        MAIN_WT="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree / {print substr($0, 10); exit}')"
+        if [[ -n "$MAIN_WT" && -x "$MAIN_WT/backend/.venv/bin/python" ]]; then
+            PYTHON_BIN="$MAIN_WT/backend/.venv/bin/python"
+        fi
+    fi
+fi
+export PYTHONPATH="${BACKEND_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+MYPY="${PYTHON_BIN} -m mypy"
 
 # i18n-Gate (läuft unabhängig von mypy, da dependency-frei): Key-Parität DE/EN,
 # Platzhalter-Konsistenz, Format-Spec-Verbot, Call-Site-Param-Deckung.
-if [[ -x .venv/bin/python ]]; then
-    .venv/bin/python "$SCRIPT_DIR/i18n_audit_backend.py" || exit 1
+if [[ -n "$PYTHON_BIN" && -x "$PYTHON_BIN" ]]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/i18n_audit_backend.py" || exit 1
 else
     echo "⚠ .venv fehlt — Backend-i18n-Audit übersprungen"
 fi
 
 # Fehlt mypy (frischer Checkout / Pi), Gate ueberspringen statt blockieren.
-if ! .venv/bin/python -c "import mypy" 2>/dev/null; then
+if [[ -z "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c "import mypy" 2>/dev/null; then
     echo "⚠ mypy nicht installiert — Typ-Gate übersprungen (.venv/bin/pip install mypy)"
     exit 0
 fi
@@ -81,8 +95,8 @@ echo "✓ keine neuen Crash-Bugklasse-Findings (Baseline: $(wc -l < "$BASELINE")
 # (Den SQLite-naiv-vs-aware-now-Vergleich kann KEIN statisches Tool sehen — dafür
 #  gibt es die Drain-Failure-ntfy-Eskalation + _as_utc-Coercion.)
 # Kein Baseline-Ratchet noetig: F+DTZ sind aktuell auf null und sollen's bleiben.
-if .venv/bin/python -c "import ruff" 2>/dev/null || .venv/bin/ruff --version >/dev/null 2>&1; then
-    if ! .venv/bin/python -m ruff check ft8_appliance --select F,DTZ --no-cache --quiet; then
+if [[ -n "$PYTHON_BIN" ]] && "$PYTHON_BIN" -c "import ruff" 2>/dev/null; then
+    if ! "$PYTHON_BIN" -m ruff check ft8_appliance --select F,DTZ --no-cache --quiet; then
         echo "✗ ruff F/DTZ-Codes (undefinierte Namen / naive datetime) — bitte fixen" >&2
         exit 1
     fi

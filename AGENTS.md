@@ -103,9 +103,11 @@ ssh ft8-pi5 'bash -s' < scripts/pi-check.sh   # 'ft8' ist der tote alte Tailscal
   Betreiber, nicht der Agent.
 - i18n ernst nehmen: UI und Backend-Texte sind DE/EN. Neue sichtbare
   Strings muessen in die passenden Kataloge und Gates.
-- Release nicht manuell taggen. `scripts/release.sh vX.Y.Z` baut Frontend,
-  aktualisiert `_version.py`, `CHANGELOG.md`, committed static assets und
-  taggt.
+- Release nicht manuell taggen und keine eigenen Release-Klone anlegen.
+  `scripts/release.sh vX.Y.Z` legt seine Arbeitskopie ueber `arbeitskopie.py`
+  selbst an, baut Frontend, aktualisiert `_version.py` + `CHANGELOG.md`, gibt
+  nach `origin/main` ab, signiert/pusht den Tag und entfernt die Arbeitskopie
+  sofort wieder.
 
 ## Sicherheit und Betrieb
 
