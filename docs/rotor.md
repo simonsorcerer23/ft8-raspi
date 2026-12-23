@@ -146,6 +146,27 @@ Der MK2-Pi spricht ihn über das Netz an (`rotor.host`).
   Repository-Fassung würde auch die Wiederholungen bei Routerausfall
   in der ersten Stunde nach dem Start verändern.
 
+- Korrigierter WLAN-Treiber seit 2026-12-23: Die Firmware des Zero 2 W
+  (BCM43430/2) lehnte jeden zweiten Wechsel des Gruppenschlüssels nach dem
+  Verbinden ab (`wsec_key error (-52)`), danach fehlten Rundrufe und ARP
+  (https://github.com/RPi-Distro/firmware-nonfree/issues/69). Die Korrektur
+  aus `rpi-6.18.y` (raspberrypi/linux, Commit `33686318b4a9`, 17.12.2026)
+  war in keinem Paket enthalten und ist deshalb selbst gebaut.
+  - Liegt unter `/lib/modules/6.18.65+rpt-rpi-v8/updates/brcmfmac.ko`,
+    `srcversion` `54E393327848BB9FCA1A5E0` (Original
+    `0EDEB7248407B7B4B033AF6`), sichtbar in
+    `/sys/module/brcmfmac/srcversion`.
+  - Gilt nur für diesen Kernel. Ein neues Kernelpaket bringt seinen eigenen
+    Treiber mit und benutzt diese Datei nicht. Danach prüfen, ob die
+    Korrektur darin steckt.
+  - Bau: `linux_6.18.65.orig.tar.xz` und `rpi/rpi.patch` aus dem
+    Quellpaket `6.18.65-1+rpt1` (archive.raspberrypi.com), daraus nur
+    `drivers/net/wireless/broadcom/brcm80211`, dazu der Commit; auf dem
+    Zero `make -C /lib/modules/$(uname -r)/build M=<Ordner brcm80211>
+    modules` (gut 3 Minuten). Gegenprobe ohne den Commit ergab die
+    `srcversion` des Originals.
+  - Zurück: Datei löschen, `depmod -a`, Neustart.
+
 In den Schritten unten heißt „am MK2-Pi“ für `rotctld` dann „am Zero“,
 und die Handprüfung läuft vom MK2-Pi aus gegen `ft8-rotor` statt
 `127.0.0.1`.
