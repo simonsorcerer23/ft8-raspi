@@ -365,7 +365,11 @@ MESSPLAN: tuple[Messung, ...] = (
         # 10.12. gelesen (MK2 + Pi 5): weiter 0 Bandwechsel in bandwechsel_log
         # (alle 3.309 QSOs seit 12.11. auf 15 m). Sebastian 10.12. (L-6QUT):
         # Lesetermin um 14 Tage auf 24.12. schieben.
-        lesen_ab=date(2026, 12, 24),
+        # 24.12. gelesen (MK2 + Pi 5, v0.201.12): weiter 0 Bandwechsel seit 12.11.
+        # (MK2: 4.404 QSOs alle 15 m, PSK live 15m=75/10m=1; Pi 5: 2.022 QSOs alle
+        # 20 m, Autopilot aus). Sebastian 24.12. (L-NMYU): Lesetermin auf
+        # 01.02.2027 schieben statt weiterer 14-Tage-Leerpruefungen im Winter.
+        lesen_ab=date(2027, 2, 1),
         danach="Sebastian entscheidet ueber den Schalter. Bleibt er an, ist er auch "
                "der Kandidat fuer die Station, sobald dort eine Mehrbandantenne ohne "
                "Abstimmung haengt. bandwechsel_log ist klein und laeuft weiter.",
