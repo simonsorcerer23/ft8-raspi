@@ -65,12 +65,11 @@ REGELN: tuple[Regel, ...] = (
     Regel(
         "kontinent_gate", "chance",
         "Aus Kontinenten mit Abschlussquote unter 5 % nur mit PSK-Beleg anrufen.",
-        "Erster Feldbeleg 2026-09-21 aus dem Kontrollarm: Die 60 Ziele, die diese "
-        "Stufe verhindert haette, schlossen zu 3,3 % ab — gegen 16,0 % bei den 412 "
-        "Kontroll-Anrufen, die kein Gate getroffen haette (z = -2,61). Davor nur "
-        "Quoten je Anruf ohne Vergleichsgruppe (08.09.: EU 18 %, AS 7 %, NA 3 %; "
-        "Zellen 12.09.: NA mittel 1,3 %).",
-        date(2026, 9, 21), _KONTROLLE,
+        "Bestaetigt 2026-12-31 am Pi 5 (30 Tage, Schattenprotokoll): 2 von 58 "
+        "(3,4 %) gegen 94 von 357 (26,3 %) ohne Gate (z = -3,83, sicher). Zuvor "
+        "erster Feldbeleg 2026-09-21: 60 verhinderte Ziele 3,3 % gegen 16,0 % "
+        "bei 412 Kontroll-Anrufen (z = -2,61).",
+        date(2026, 12, 31), _KONTROLLE,
     ),
     Regel(
         "schwach_ohne_psk", "chance",
@@ -96,17 +95,22 @@ REGELN: tuple[Regel, ...] = (
     Regel(
         "einzelner_schwacher_cq", "chance",
         "Ein einzelner Kandidat unter -16 dB ohne Award-/Kontextsignal wird nicht angerufen.",
-        "Abschlussquote faellt an der Kante -16/-17 dB (Anruf-Telemetrie, 2026-09-13). "
-        "Der Filter war bis 13.09. vom Schwach-Gate abgeschirmt und hat erst seitdem "
-        "eine eigene Wirkung; Ausbeute-Vergleich steht aus.",
-        date(2026, 9, 13), _KONTROLLE,
+        "Feldbeleg 2026-12-31 am MK2 (30 Tage, Schattenprotokoll): 1 von 53 "
+        "(1,9 %) gegen 184 von 659 (27,9 %) ohne Gate (z = -4,16, sicher). Zuvor "
+        "Kante bei -16/-17 dB aus Anruf-Telemetrie (2026-09-13).",
+        date(2026, 12, 31), _KONTROLLE,
     ),
     Regel(
         "fernziel_allein", "chance",
         "Ein einzelner Kandidat ueber 4000 km ohne neues DXCC wird nicht angerufen; CQ ist besser.",
-        "Alleingang 10.-12.09. (388 Anrufe): > 4000 km 1 von 77 (1,3 %), < 2000 km 27,3 %; "
-        "bei ruhigem Band 0 von 32 gegen 15 von 64 nah. A/B gegen CQ seit v0.110.0.",
-        date(2026, 9, 12),
+        "Stationsabhaengig (2026-12-31, 30 Tage, Schattenprotokoll): Am MK2 "
+        "(15 m, Richtantenne) 86 von 329 (26,1 %) gegen 184 von 659 (27,9 %) "
+        "ohne Gate (z = -0,59, Rauschen; > 4000 km gesamt 25,9 %) — dort am "
+        "31.12.2026 abgeschaltet (hunt_sole_dx_gate: false). Am Pi 5 (20 m) "
+        "weiterhin schwach (1 von 8 = 12,5 % im Schattenprotokoll, > 4000 km "
+        "gesamt 4 von 157 = 2,5 %; zuvor 10.-12.09.: 1 von 77 = 1,3 %) — dort "
+        "aktiv belassen.",
+        date(2026, 12, 31),
         "A/B-Abschnitt 'Fernziel-Gate' (bringt CQ mehr als der 2-%-Anruf?) und " + _KONTROLLE,
     ),
     Regel(

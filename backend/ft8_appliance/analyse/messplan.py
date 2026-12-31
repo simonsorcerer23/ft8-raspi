@@ -621,7 +621,7 @@ MESSPLAN: tuple[Messung, ...] = (
         schalter=("hunt_zellen_prior_ab",),
     ),
     Messung(
-        "vorab_decode", "laufend",
+        "vorab_decode", "entschieden",
         "Bringt ein Decode vor der Slotgrenze puenktlichere und damit erfolgreichere Antworten?",
         ("pick_attempt.pre_decode", "config:decoder_pre_decode_ab"),
         "Vorab-Decode: was der fruehere Durchgang bringt (A/B)",
@@ -631,9 +631,16 @@ MESSPLAN: tuple[Messung, ...] = (
         "Vorab aus, A/B aus. Dazwischen weiterlaufen lassen und 14 Tage spaeter "
         "erneut lesen.",
         lesen_ab=date(2026, 11, 28),
-        danach="Sebastian entscheidet. Bleibt Vorab aus, kann die Spalte pre_decode "
-               "weg; tx_offset_s bleibt (Sendeversatz).",
+        danach="A/B aus (decoder_pre_decode_ab: false), Vorab-Decode fest an "
+               "(decoder_pre_decode: true) auf beiden Stationen (ft8-mk2 und "
+               "ft8-pi5). pre_decode und tx_offset_s bleiben als Laufkontrolle.",
         seit=date(2026, 11, 14),
+        ergebnis="31.12.2026 am MK2 (seit 14.11., bereinigt nach Paritaets-Fix): "
+                 "vorab 1655 von 4935 (33,5 %) gegen regulaer 2482 von 9159 "
+                 "(27,1 %), z = +8,00 (sicher). In den letzten 30 Tagen "
+                 "Sendeversatz 0,03 s (96 % rechtzeitig) gegen 0,628 s (7 %), "
+                 "im Mittel 2,09 gegen 1,86 Kandidaten. Sebastian 31.12.: auf "
+                 "MK2 und Pi 5 fest einschalten, A/B aus.",
         quelle="Zweiter Anlauf (Sebastian, 14.11.2026). Der erste (11./12.09.) endete "
                "mit 'Versatz 0,05 statt 0,995 s, aber kein Erfolgsgewinn; der fruehe "
                "Durchgang kostet Auswahl' und galt als entschieden. Das Audit vom "
@@ -835,12 +842,18 @@ def nach_status(status: str) -> list[Messung]:
 
 def laufende_ab(cfg: AppConfig | None = None) -> tuple[str, ...]:
     """Report the enabled A/B tests, including conditional control groups."""
+    if cfg is None:
+        return tuple(
+            schalter
+            for messung in MESSPLAN
+            if messung.status == "laufend" and messung.ab_wenn is None
+            for schalter in messung.schalter
+        )
     return tuple(
         schalter
         for messung in MESSPLAN
-        if messung.status == "laufend"
-        and (messung.ab_wenn(cfg) if cfg is not None and messung.ab_wenn else
-             messung.ab_wenn is None)
+        if (messung.ab_wenn is not None and messung.ab_wenn(cfg))
+        or (messung.status == "laufend" and messung.ab_wenn is None)
         for schalter in messung.schalter
     )
 

@@ -40,8 +40,11 @@ Zwei Fallen, in die eine Auswertung sonst laeuft:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
+import gzip
 import os
 from contextlib import closing, contextmanager
+import shutil
 import statistics
 import sqlite3
 import subprocess
@@ -53,7 +56,7 @@ from pathlib import Path
 # ein Register, kein zweiter Namensraum. Nur Standardbibliothek dort.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from ft8_appliance.analyse.regelregister import REGELN, stufen as _register_stufen, ueberfaellige  # noqa: E402
-from ft8_appliance.analyse.messplan import MESSPLAN, faellige, nach_status  # noqa: E402
+from ft8_appliance.analyse.messplan import faellige, nach_status  # noqa: E402
 from ft8_appliance.analyse.stochastik import (  # noqa: E402
     bereinige_tagesgang, mantel_haenszel, n_fuer_nachweis, spearman, urteil,
     urteil_korrelation, urteil_rate,
@@ -72,11 +75,12 @@ def hole_db(quelle: str | None):
         yield Path(quelle)
         return
     with tempfile.TemporaryDirectory(prefix="ft8-qso-bilanz-") as ordner:
+        ziel_gz = Path(ordner) / "qso.sqlite.gz"
         ziel = Path(ordner) / "qso.sqlite"
         # SQLite liest einen konsistenten Schnappschuss der laufenden DB
-        # inklusive WAL. Ueber SSH geht nur die fertige Kopie.
+        # inklusive WAL und streamt ihn gzip-komprimiert (Stufe 1) ueber SSH.
         kopiere = """
-import pathlib, shutil, sqlite3, sys, tempfile
+import gzip, pathlib, shutil, sqlite3, sys, tempfile
 
 with tempfile.TemporaryDirectory(prefix="ft8-qso-bilanz-") as ordner:
     kopie = pathlib.Path(ordner) / "qso.sqlite"
@@ -84,13 +88,17 @@ with tempfile.TemporaryDirectory(prefix="ft8-qso-bilanz-") as ordner:
         with sqlite3.connect(kopie) as ziel:
             quelle.backup(ziel)
     with kopie.open("rb") as datei:
-        shutil.copyfileobj(datei, sys.stdout.buffer)
+        with gzip.GzipFile(fileobj=sys.stdout.buffer, mode="wb", compresslevel=1) as gz:
+            shutil.copyfileobj(datei, gz, length=1024 * 1024)
 """
-        with ziel.open("wb") as ausgabe:
+        with ziel_gz.open("wb") as ausgabe:
             subprocess.run(
                 ["ssh", "-o", "BatchMode=yes", PI, "sudo", "-n", "python3", "-", FERN],
-                input=kopiere.encode(), stdout=ausgabe, check=True, timeout=120,
+                input=kopiere.encode(), stdout=ausgabe, check=True, timeout=300,
             )
+        with gzip.open(ziel_gz, "rb") as quelle_gz, ziel.open("wb") as ausgabe:
+            shutil.copyfileobj(quelle_gz, ausgabe, length=1024 * 1024)
+        ziel_gz.unlink()
         yield ziel
 
 
@@ -1213,6 +1221,19 @@ def bericht(args: argparse.Namespace, con: sqlite3.Connection) -> int:
         (seit,),
     ).fetchall()
     laengste = {"completed": Counter(), "bailed": Counter()}
+    eigene = sorted({str(me) for _, _, me, outc in anrufe if outc in laengste and me})
+    # Eine Bulk-Abfrage statt N+1 Einzelabfragen je Anruf (nutzt ix_decode_call_to).
+    decodes_an_uns: dict[tuple[str, str], list[str]] = {}
+    if eigene:
+        platzhalter = ",".join("?" for _ in eigene)
+        for c_from, c_to, d_ts in con.execute(
+            f"select call_from, call_to, ts from decode "
+            f"where call_to in ({platzhalter}) and ts >= datetime('now', ?) "
+            f"order by call_from, call_to, ts",
+            (*eigene, seit),
+        ):
+            if c_from and d_ts:
+                decodes_an_uns.setdefault((str(c_from), str(c_to)), []).append(str(d_ts))
     for ts, call, me, outc in anrufe:
         if outc not in laengste:
             continue
@@ -1220,14 +1241,17 @@ def bericht(args: argparse.Namespace, con: sqlite3.Connection) -> int:
             t0 = _dt.fromisoformat(str(ts))
         except ValueError:
             continue
-        rows = con.execute(
-            "select ts from decode where call_from=? and call_to=? and ts>=? and ts<=? order by ts",
-            (call, me, str(ts), (t0 + _td(minutes=12)).isoformat(sep=" ")),
-        ).fetchall()
-        if not rows:
+        ts_liste = decodes_an_uns.get((str(call), str(me)))
+        if not ts_liste:
             laengste[outc]["nie"] += 1
             continue
-        zeiten = [t0] + [_dt.fromisoformat(str(r[0])) for r in rows]
+        ts_str = str(ts)
+        bis_str = (t0 + _td(minutes=12)).isoformat(sep=" ")
+        treffer = ts_liste[bisect_left(ts_liste, ts_str):bisect_right(ts_liste, bis_str)]
+        if not treffer:
+            laengste[outc]["nie"] += 1
+            continue
+        zeiten = [t0] + [_dt.fromisoformat(r) for r in treffer]
         luecken = [round((b - a).total_seconds() / 15) for a, b in zip(zeiten, zeiten[1:])]
         laengste[outc][min(max(luecken), 10)] += 1
     n_erfolg = sum(laengste["completed"].values())
@@ -1504,27 +1528,50 @@ def bericht(args: argparse.Namespace, con: sqlite3.Connection) -> int:
     # Taugt es als Ersatz, wenn uns *irgendjemand* aus dem Gebiet des Ziels
     # hoert? Am 2026-09-12 trennte das ohne eigenen Beleg 22,2 % von 14,0 %
     # (z = +2,61) — staerker belegt als der eigene Beleg selbst.
-    zeilen = con.execute(
-        "with ziel as ("
-        "  select p.ts, p.outcome, p.psk_heard_us,"
-        "         (select substr(upper(d.grid),1,2) from decode d"
-        "           where d.call_from = p.target_call and d.ts <= p.ts"
-        "             and d.grid is not null order by d.ts desc limit 1) feld"
-        "  from pick_attempt p where p.ts > datetime('now',?)),"
-        "mit as ("
-        "  select z.*, (select count(*) from psk_reporter_in r"
-        # 0,0208 Tage = eine halbe Stunde. Kuerzer waere sauberer, aber die
-        # Berichte kommen in Schueben — ein zu enges Fenster verliert sie.
-        "      where substr(upper(r.rx_grid),1,2) = z.feld"
-        "        and abs(julianday(r.ts) - julianday(z.ts)) < 0.0208) > 0 nachbar"
-        "  from ziel z where z.feld is not null)"
-        " select case when psk_heard_us=1 then 'eigener Beleg' else 'ohne eigenen' end,"
-        "        case when nachbar then 'Nachbar hoert uns' else 'kein Nachbar' end,"
-        "        count(*), round(100.0*sum(outcome='completed')/count(*),1)||' %',"
-        "        sum(outcome='completed')"
-        " from mit group by 1, 2 order by 1 desc, 2",
+    # 1 Bulk-Abfrage statt korrelierter O(N*M)-Subquery ueber psk_reporter_in:
+    # 0,0208 Tage = eine halbe Stunde. Kuerzer waere sauberer, aber die
+    # Berichte kommen in Schueben — ein zu enges Fenster verliert sie.
+    ziele = con.execute(
+        "select julianday(p.ts), p.outcome, p.psk_heard_us,"
+        "       (select substr(upper(d.grid),1,2) from decode d"
+        "         where d.call_from = p.target_call and d.ts <= p.ts"
+        "           and d.grid is not null order by d.ts desc limit 1) feld"
+        " from pick_attempt p where p.ts > datetime('now',?)",
         (seit,),
     ).fetchall()
+    psk_nach_feld: dict[str, list[float]] = {}
+    for feld, jd in con.execute(
+        "select substr(upper(rx_grid),1,2), julianday(ts) from psk_reporter_in"
+        " where rx_grid is not null and ts >= datetime('now', ?, '-1 hour')"
+        " order by ts",
+        (seit,),
+    ):
+        if feld and jd is not None:
+            psk_nach_feld.setdefault(str(feld), []).append(float(jd))
+    gruppen: dict[tuple[str, str], list[int]] = {}
+    for jd, outcome, psk_heard_us, feld in ziele:
+        if not feld or jd is None:
+            continue
+        zeiten = psk_nach_feld.get(str(feld))
+        nachbar = False
+        if zeiten:
+            i = bisect_left(zeiten, float(jd) - 0.0208)
+            if i < len(zeiten) and zeiten[i] < float(jd) + 0.0208:
+                nachbar = True
+        schl = (
+            "eigener Beleg" if psk_heard_us == 1 else "ohne eigenen",
+            "Nachbar hoert uns" if nachbar else "kein Nachbar",
+        )
+        eintrag = gruppen.setdefault(schl, [0, 0])
+        eintrag[0] += 1
+        if outcome == "completed":
+            eintrag[1] += 1
+    zeilen = [
+        (k[0], k[1], n, f"{round(100.0 * c / n, 1)} %", c)
+        for k, (n, c) in sorted(gruppen.items(), key=lambda x: (x[0][0], x[0][1]))
+    ]
+    # Wie bisher: 'ohne eigenen' vor 'eigener Beleg' (order by 1 desc, 2)
+    zeilen.sort(key=lambda z: (z[0] != "ohne eigenen", z[1]))
     if zeilen:
         tabelle([(z[0], z[1], z[2], z[3]) for z in zeilen],
                 ("eigener Beleg", "Nachbarschaft", "Versuche", "Abschluss"))
@@ -1934,15 +1981,16 @@ def bericht(args: argparse.Namespace, con: sqlite3.Connection) -> int:
     ).fetchall(), ("Call", "Decodes", "Versuche", "QSO"))
 
     print("\n=== Bandrand: sitzt hunt_audio_freq_min_hz an der richtigen Stelle? ===")
-    # Die Audio-Frequenz steht nicht am Anruf, sondern am Decode davor —
-    # deshalb der Unterabfrage-Umweg ueber das letzte Signal der Gegenstation.
+    # Neuere Zeilen tragen freq_offset_hz direkt am Anruf; nur fuer aeltere
+    # NULL-Zeilen greift der Unterabfrage-Umweg ueber den letzten Decode.
+    hz_sub = (
+        "(select d.freq_offset_hz from decode d"
+        "  where d.call_from = p.target_call and d.ts <= p.ts"
+        "  order by d.ts desc limit 1)"
+    )
+    hz_expr = f"coalesce(p.freq_offset_hz, {hz_sub})" if hat_spalte(con, "pick_attempt", "freq_offset_hz") else hz_sub
     roh = con.execute(
-        "with v as ("
-        "  select p.outcome,"
-        "    (select d.freq_offset_hz from decode d"
-        "      where d.call_from = p.target_call and d.ts <= p.ts"
-        "      order by d.ts desc limit 1) as hz"
-        "  from pick_attempt p)"
+        f"with v as (select p.outcome, {hz_expr} as hz from pick_attempt p)"
         " select case when hz < 400 then 'unter 400 Hz'"
         "             when hz < 500 then '400-499 Hz'"
         "             when hz < 700 then '500-699 Hz'"
