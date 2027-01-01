@@ -109,7 +109,29 @@ echte_staende() {
 }
 
 umask 077
-if ! ssh -o ConnectTimeout=20 -o BatchMode=yes "sebastian@${HOST}" true 2>/dev/null; then
+# In einem systemd-User-Namespace (z. B. Drop-in InaccessiblePaths=) ist UID 0
+# nicht abgebildet: /etc/ssh/ssh_config(.d/*) gehoert dann nobody (65534), und
+# OpenSSH >= 10.2 bricht mit "Bad owner or permissions" sofort ab. Mit -F auf
+# die eigene ~/.ssh/config (oder /dev/null) ueberspringt ssh /etc/ssh/ssh_config,
+# waehrend die Haertung der Unit unveraendert aktiv bleibt.
+SSH_CMD=(ssh)
+if [ -e /etc/ssh/ssh_config ]; then
+    ETC_SSH_UID="$(stat -L -c %u /etc/ssh/ssh_config 2>/dev/null || echo 0)"
+    if [ "$ETC_SSH_UID" != "0" ] && [ "$ETC_SSH_UID" != "$(id -u)" ]; then
+        if [ -r "${HOME}/.ssh/config" ]; then
+            SSH_CMD+=( -F "${HOME}/.ssh/config" )
+        else
+            SSH_CMD+=( -F /dev/null )
+        fi
+    fi
+fi
+
+SSH_PROBE_ERR=""
+if ! SSH_PROBE_ERR="$("${SSH_CMD[@]}" -o ConnectTimeout=20 -o BatchMode=yes "sebastian@${HOST}" true 2>&1)"; then
+    if grep -qE "Bad owner or permissions|Bad configuration option|command-line line" <<<"$SSH_PROBE_ERR"; then
+        echo "!! Lokaler SSH-Fehler fuer ${HOST}: ${SSH_PROBE_ERR%%$'\n'*}"
+        exit 1
+    fi
     LETZTER="$(echte_staende | sed -n "1p")"
     if [ -n "$LETZTER" ]; then
         ALTER_H=$(( ( $(date +%s) - $(stat -c %Y "$LETZTER/ft8-backup.tgz") ) / 3600 ))
@@ -138,7 +160,7 @@ echo "== Backup von ${HOST} nach ${DEST}"
 
 # SQLite erzeugt einen konsistenten Stand einschliesslich des aktiven WAL.
 # Das Archiv laeuft nur ueber SSH, auf dem Pi liegt allein die private DB-Kopie.
-ssh -o ConnectTimeout=20 "sebastian@${HOST}" "bash -s -- ${PATHS[*]}" >"$ARCHIV" <<'REMOTE'
+"${SSH_CMD[@]}" -o ConnectTimeout=20 "sebastian@${HOST}" "bash -s -- ${PATHS[*]}" >"$ARCHIV" <<'REMOTE'
 set -euo pipefail
 APP_DIR=/home/sebastian/ft8-raspi
 if [ -f /etc/ft8-appliance/install.env ]; then
@@ -246,14 +268,15 @@ if command -v rsync >/dev/null 2>&1; then
     # Den Exitcode von rsync auswerten, nicht den von grep: Bis 2026-11-14
     # verschluckte "| grep ... || true" jeden Uebertragungsfehler, und die
     # Zeile darunter meldete "ok" aus dem Altbestand.
-    RSYNC_AUS="$(rsync -a --info=stats2 "sebastian@${HOST}:/var/lib/ft8-appliance/qsl/" "${SPIEGEL}/" 2>&1)" \
+    RSYNC_SSH="$(printf '%q ' "${SSH_CMD[@]}")"
+    RSYNC_AUS="$(rsync -a --info=stats2 -e "${RSYNC_SSH% }" "sebastian@${HOST}:/var/lib/ft8-appliance/qsl/" "${SPIEGEL}/" 2>&1)" \
         || { echo "!! rsync der QSL-Karten fehlgeschlagen:"; echo "$RSYNC_AUS" | tail -3; FAIL=1; }
     grep -E "Number of .*files transferred|Total transferred" <<<"$RSYNC_AUS" || true
     ANZ="$(find "$SPIEGEL" -type f -name '*.jpg' | wc -l)"
     echo "   ok   ${ANZ} Karten im Spiegel ($(du -sh "$SPIEGEL" | cut -f1))"
     # Leer ist nur ein Fehler, wenn die Station Karten hat. Eine Station,
     # deren Operator kein eQSL-Konto abholt, hat keine.
-    if [ "$ANZ" -eq 0 ] && ssh "sebastian@${HOST}" 'ls /var/lib/ft8-appliance/qsl/* >/dev/null 2>&1'; then
+    if [ "$ANZ" -eq 0 ] && "${SSH_CMD[@]}" "sebastian@${HOST}" 'ls /var/lib/ft8-appliance/qsl/* >/dev/null 2>&1'; then
         echo "!! Spiegel leer, obwohl die Station Karten hat"; FAIL=1
     fi
 else
