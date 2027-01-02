@@ -5,4 +5,7 @@ Description=Meldung: Sicherung der FT8-Appliance fehlgeschlagen
 Type=oneshot
 # Die letzten Zeilen des gescheiterten Laufs gleich mitgeben — die Meldung
 # soll sagen, WAS fehlt, nicht nur DASS etwas fehlt.
-ExecStart=/bin/sh -c 'notify-send -u critical -a "FT8-Sicherung" "FT8-Sicherung fehlgeschlagen" "$(journalctl --user -u ft8-backup.service -n 6 --no-pager -o cat | tail -n 4)"'
+# busctl statt notify-send: unter Ubuntu 26.04 / Mint 27 verweigert das
+# AppArmor-Profil /etc/apparmor.d/notify-send (ohne attach_disconnected)
+# in systemd-Mount-Namespaces (z. B. InaccessiblePaths=) den Session-Bus.
+ExecStart=/bin/sh -c 'exec busctl --user call -- org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications Notify "susssasa{sv}i" "FT8-Sicherung" 0 "" "FT8-Sicherung fehlgeschlagen" "$(journalctl --user -u ft8-backup.service -n 6 --no-pager -o cat | tail -n 4)" 0 1 urgency y 2 -1'
